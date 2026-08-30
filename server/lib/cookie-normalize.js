@@ -93,8 +93,8 @@ function parseCookieInput(raw, options) {
     options && options.domain != null && String(options.domain).trim()
       ? sanitizeCookieDomain(options.domain)
       : options && options.homepage
-        ? domainFromHomepage(options.homepage)
-        : DEFAULT_COOKIE_DOMAIN
+      ? domainFromHomepage(options.homepage)
+      : DEFAULT_COOKIE_DOMAIN
 
   try {
     const parsed = JSON.parse(text)
@@ -197,8 +197,8 @@ function toCdpCookieParams(cookie) {
     normalized.expires != null
       ? normalized.expires
       : normalized.expirationDate != null
-        ? normalized.expirationDate
-        : null
+      ? normalized.expirationDate
+      : null
   if (expiresRaw != null) {
     const n = Number(expiresRaw)
     if (Number.isFinite(n) && n > 0) {

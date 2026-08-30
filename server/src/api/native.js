@@ -629,8 +629,9 @@ export async function deleteBrowser(id) {
 
 const IMPORT_BATCH_SIZE = 25
 
-export async function batchAddBrowsers(items, defaultName) {
+export async function batchAddBrowsers(items, defaultName, options = {}) {
   const listItems = Array.isArray(items) ? items : []
+  const skipCrx = !!(options && options.skipCrx)
   if (!listItems.length) {
     return { created: [] }
   }
@@ -650,15 +651,25 @@ export async function batchAddBrowsers(items, defaultName) {
       const res = await batchCreateEnvironments(chunk)
       const part = (res && res.data && res.data.created) || []
       created.push(...part)
-      for (let j = 0; j < part.length; j++) {
-        const env = part[j]
-        const src = listItems[i + j] || {}
-        await syncEnvCrxBindings(String(env.id), src.crxIds || []).catch(console.warn)
+      if (!skipCrx) {
+        for (let j = 0; j < part.length; j++) {
+          const env = part[j]
+          const src = listItems[i + j] || {}
+          await syncEnvCrxBindings(String(env.id), src.crxIds || []).catch(console.warn)
+        }
       }
       await mergeSyncToBridge(part, {
         syncWorkers: 'ids',
         ids: part.map(env => env.id)
       })
+      if (options.onProgress) {
+        options.onProgress({
+          phase: 'writing',
+          current: Math.min(i + part.length, payload.length),
+          total: payload.length,
+          batchCreated: part.length
+        })
+      }
     }
     return { created }
   }
@@ -681,22 +692,49 @@ export async function batchAddBrowsers(items, defaultName) {
   return { created }
 }
 
-export async function batchDeleteBrowsers(ids) {
+export async function batchDeleteBrowsers(ids, options = {}) {
   const idList = (Array.isArray(ids) ? ids : []).map(id => String(id))
+  const mode = options && options.mode === 'fast' ? 'fast' : 'full'
   if (!idList.length) {
     return { deleted: [], failed: [] }
   }
 
+  const runningIds = new Set(
+    ((await chromeSend('getRuningBrowser').catch(() => [])) || []).map(id => String(id))
+  )
+
   if (getToken()) {
     const res = await batchDeleteEnvironments(idList)
     const result = (res && res.data) || { deleted: [], failed: [] }
-    for (const id of result.deleted || []) {
-      await chromeSend('deleteBrowser', id).catch(() => {})
+    const deleted = result.deleted || []
+    const failed = [...(result.failed || [])]
+
+    if (mode === 'fast') {
+      const fullStopIds = deleted.filter(id => runningIds.has(String(id)))
+      const fastIds = deleted.filter(id => !runningIds.has(String(id)))
+      for (const id of fullStopIds) {
+        await chromeSend('deleteBrowser', id).catch(err => {
+          failed.push({ id, message: (err && err.message) || String(err) })
+        })
+      }
+      for (const id of fastIds) {
+        await chromeSend('deleteBrowser', id, { fast: true }).catch(err => {
+          failed.push({ id, message: (err && err.message) || String(err) })
+        })
+      }
+      if (fastIds.length) {
+        chromeSend('purgeBrowserProfiles', fastIds, { concurrency: 3 }).catch(() => {})
+      }
+    } else {
+      for (const id of deleted) {
+        await chromeSend('deleteBrowser', id).catch(() => {})
+      }
     }
-    await syncListToBridge(removeIdsFromBridge(result.deleted || []), {
+
+    await syncListToBridge(removeIdsFromBridge(deleted), {
       syncWorkers: 'none'
     })
-    return result
+    return { deleted, failed, mode }
   }
 
   const deleted = []
@@ -704,7 +742,11 @@ export async function batchDeleteBrowsers(ids) {
   let list = await getBrowserList()
   for (const id of idList) {
     try {
-      await chromeSend('deleteBrowser', id).catch(() => {})
+      if (mode === 'fast' && !runningIds.has(id)) {
+        await chromeSend('deleteBrowser', id, { fast: true }).catch(() => {})
+      } else {
+        await chromeSend('deleteBrowser', id).catch(() => {})
+      }
       const idx = list.findIndex(it => String(it.id) === id)
       if (idx >= 0) {
         list.splice(idx, 1)
@@ -716,10 +758,16 @@ export async function batchDeleteBrowsers(ids) {
       failed.push({ id, message: err && err.message ? err.message : String(err) })
     }
   }
+  if (mode === 'fast') {
+    const fastIds = deleted.filter(id => !runningIds.has(String(id)))
+    if (fastIds.length) {
+      chromeSend('purgeBrowserProfiles', fastIds, { concurrency: 3 }).catch(() => {})
+    }
+  }
   const data = { users: list }
   localStorage.setItem('list', JSON.stringify(data))
   await chromeSendTimeout('setBrowserList', 30000, data)
-  return { deleted, failed }
+  return { deleted, failed, mode }
 }
 
 export async function batchSetBrowserGroup(ids, group) {

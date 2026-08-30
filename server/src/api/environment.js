@@ -85,6 +85,23 @@ export function batchUpdateEnvironmentGroup(ids, group) {
   })
 }
 
+/** Same-tenant users for member multi-select */
+export function fetchMemberOptions() {
+  return request({
+    url: '/api/environments/member-options',
+    method: 'get'
+  })
+}
+
+/** Update environment memberIds (admin: any; owner: own only) */
+export function updateEnvironmentMembers(envId, memberIds) {
+  return request({
+    url: `/api/environments/${envId}/members`,
+    method: 'put',
+    data: { memberIds: memberIds || [] }
+  })
+}
+
 /** 读取环境 siteSnapshot（含 jddj） */
 export function fetchEnvironmentSiteSnapshot(envId) {
   return request({

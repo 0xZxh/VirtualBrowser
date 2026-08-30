@@ -11,6 +11,9 @@ export class Environment {
   @Prop({ required: true, index: true })
   ownerId: string
 
+  @Prop({ type: [String], default: [] })
+  memberIds: string[]
+
   @Prop({ required: true, index: true, default: '1' })
   tenantId: string
 

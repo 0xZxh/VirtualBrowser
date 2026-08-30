@@ -8,7 +8,8 @@ const state = {
   name: '',
   avatar: '',
   introduction: '',
-  roles: []
+  roles: [],
+  userId: ''
 }
 
 const mutations = {
@@ -26,6 +27,9 @@ const mutations = {
   },
   SET_ROLES: (state, roles) => {
     state.roles = roles
+  },
+  SET_USER_ID: (state, userId) => {
+    state.userId = userId || ''
   }
 }
 
@@ -58,13 +62,14 @@ const actions = {
             reject('验证失败，请重新登录')
           }
 
-          const { roles, name, username, avatar, introduction } = data
+          const { roles, name, username, avatar, introduction, id } = data
 
           if (!roles || roles.length <= 0) {
             reject('getInfo: roles must be a non-null array!')
           }
 
           commit('SET_ROLES', roles)
+          commit('SET_USER_ID', id || '')
           commit('SET_NAME', name || username || '')
           commit('SET_AVATAR', avatar || '')
           commit('SET_INTRODUCTION', introduction || '')
@@ -83,6 +88,7 @@ const actions = {
         .then(async () => {
           commit('SET_TOKEN', '')
           commit('SET_ROLES', [])
+          commit('SET_USER_ID', '')
           removeToken()
           resetRouter()
           dispatch('permission/resetRoutes', null, { root: true })
@@ -105,6 +111,7 @@ const actions = {
     return new Promise(resolve => {
       commit('SET_TOKEN', '')
       commit('SET_ROLES', [])
+      commit('SET_USER_ID', '')
       removeToken()
       resolve()
     })

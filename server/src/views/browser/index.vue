@@ -81,6 +81,9 @@
             <el-switch v-model="jddjRefreshLeader" @change="onJddjRefreshLeaderChange" />
           </span>
         </el-tooltip>
+        <span v-if="isAdmin && jddjScheduleNextAt" class="jddj-schedule-next">
+          {{ jddjScheduleNextLabel }}
+        </span>
         <el-button plain @click="showSettingsDialog">IP查询API设置</el-button>
         <el-upload
           v-permission="['admin', 'operator']"
@@ -92,6 +95,19 @@
         >
           <el-button plain>{{ $t('browser.import.import') }}</el-button>
         </el-upload>
+        <el-upload
+          v-permission="['admin', 'operator']"
+          action=""
+          accept=".xlsx,.xls"
+          :auto-upload="false"
+          :show-file-list="false"
+          :on-change="onImportExcel"
+        >
+          <el-button plain>{{ $t('browser.import.cookieExcel') }}</el-button>
+        </el-upload>
+        <el-button v-permission="['admin', 'operator']" plain @click="downloadCookieExcelTemplate">
+          {{ $t('browser.import.cookieExcelTemplate') }}
+        </el-button>
         <el-button v-permission="['admin', 'operator']" plain @click="onExport">
           {{ $t('browser.import.export') }}
         </el-button>
@@ -143,6 +159,25 @@
           </el-tooltip>
         </template>
       </el-table-column>
+      <el-table-column :label="$t('browser.jddjSubAccountColumn')" min-width="160px" align="center">
+        <template slot-scope="{ row }">
+          <div
+            class="jddj-subaccount-cell"
+            :title="jddjSubAccountTooltip(row)"
+            @click="openJddjOrdersDrawer(row, 'subAccounts')"
+          >
+            <div class="jddj-subaccount-name">{{ jddjSubAccountLoginName(row) || '—' }}</div>
+            <div
+              v-if="jddjSubAccountOrgCode(row) || jddjSubAccountPhone(row)"
+              class="jddj-subaccount-meta"
+            >
+              <span v-if="jddjSubAccountOrgCode(row)">{{ jddjSubAccountOrgCode(row) }}</span>
+              <span v-if="jddjSubAccountOrgCode(row) && jddjSubAccountPhone(row)">·</span>
+              <span v-if="jddjSubAccountPhone(row)">{{ jddjSubAccountPhone(row) }}</span>
+            </div>
+          </div>
+        </template>
+      </el-table-column>
       <el-table-column v-if="isAdmin" :label="$t('browser.owner')" min-width="90px" align="center">
         <template slot-scope="{ row }">
           <span>{{ ownerDisplayName(row.ownerId) }}</span>
@@ -156,17 +191,19 @@
       >
         <template slot-scope="{ row }">
           <span>{{ jddjShopId(row) || '—' }}</span>
+          <el-tag
+            v-if="jddjShopId(row) && isDuplicateShopId(row)"
+            size="mini"
+            type="warning"
+            class="shop-id-dup-tag"
+          >
+            {{ $t('browser.jddjDuplicateShopId') }}
+          </el-tag>
         </template>
       </el-table-column>
-      <el-table-column
-        :label="$t('browser.date')"
-        sortable="custom"
-        prop="createdAt"
-        width="150px"
-        align="center"
-      >
+      <el-table-column :label="$t('browser.lastRefresh')" width="130px" align="center">
         <template slot-scope="{ row }">
-          <span>{{ formatCreatedAt(row) }}</span>
+          <span>{{ jddjLastRefreshAt(row) || '—' }}</span>
         </template>
       </el-table-column>
 
@@ -178,6 +215,7 @@
               <div slot="content" class="sync-tooltip">
                 <div>{{ formatSyncVersion(row.syncStatus) }}</div>
                 <div>{{ $t('browser.cloudSyncHint') }}</div>
+                <div>{{ $t('browser.cloudSyncNotJddjHint') }}</div>
               </div>
               <el-tag :type="syncStatusTagType(row.syncStatus.status)" size="mini">
                 {{ syncStatusLabel(row.syncStatus.status) }}
@@ -213,18 +251,38 @@
         </template>
       </el-table-column>
 
-      <el-table-column :label="$t('browser.jddjColumn')" width="240" align="center">
+      <el-table-column :label="$t('browser.jddjColumn')" width="280" align="center">
         <template slot-scope="{ row }">
           <div class="jddj-cell" :class="{ 'is-loading': row.jddjLoading }">
-            <div
-              class="jddj-summary"
-              :title="jddjSummaryTitle(row)"
-              @click="openJddjOrdersDrawer(row)"
-            >
-              <span class="jddj-shop">{{ jddjShopName(row) }}</span>
-              <span v-if="jddjHasSnapshot(row)" class="jddj-status-inline">
-                · {{ jddjBusinessStatus(row) }}
-              </span>
+            <div class="jddj-cell-body">
+              <div
+                class="jddj-summary"
+                :title="jddjSummaryTitle(row)"
+                @click="openJddjOrdersDrawer(row)"
+              >
+                <span class="jddj-shop">{{ jddjShopName(row) }}</span>
+                <span v-if="jddjHasSnapshot(row)" class="jddj-status-inline">
+                  · {{ jddjBusinessStatus(row) }}
+                </span>
+                <el-tooltip
+                  v-if="jddjMaybeOffline(row)"
+                  :content="$t('browser.jddjMaybeOfflineHint')"
+                  placement="top"
+                >
+                  <el-tag size="mini" type="warning" class="jddj-offline-tag">
+                    {{ $t('browser.jddjMaybeOffline') }}
+                  </el-tag>
+                </el-tooltip>
+                <el-tooltip
+                  v-else-if="jddjQueryFailed(row)"
+                  :content="jddjQueryFailedHint(row)"
+                  placement="top"
+                >
+                  <el-tag size="mini" type="danger" class="jddj-offline-tag">
+                    {{ $t('browser.jddjFetchFailed') }}
+                  </el-tag>
+                </el-tooltip>
+              </div>
             </div>
             <div class="jddj-controls">
               <el-tooltip :content="$t('browser.jddjAutoRefresh')" placement="top">
@@ -278,10 +336,11 @@
             type="primary"
             size="mini"
             icon="el-icon-video-play"
-            :disabled="isRowBusy(row)"
+            :loading="row.runLoading"
+            :disabled="isRowBusy(row) && !row.runLoading"
             @click="handleLaunch(row)"
           >
-            {{ $t('browser.launch') }}
+            {{ row.runLoading && row.runLoadingStage ? row.runLoadingStage : $t('browser.launch') }}
           </el-button>
         </template>
       </el-table-column>
@@ -948,7 +1007,7 @@
     <el-drawer
       :title="$t('browser.jddjOrdersTitle')"
       :visible.sync="jddjDrawerVisible"
-      size="480px"
+      size="520px"
       append-to-body
     >
       <div v-if="jddjDrawerRow" class="jddj-drawer">
@@ -957,20 +1016,91 @@
           <div class="jddj-meta">
             {{ jddjBusinessStatus(jddjDrawerRow) }}
             <span v-if="jddjFetchedAt(jddjDrawerRow)">· {{ jddjFetchedAt(jddjDrawerRow) }}</span>
+            <span v-if="jddjLastRefreshAt(jddjDrawerRow)">
+              · {{ $t('browser.jddjLastRefresh') }}: {{ jddjLastRefreshAt(jddjDrawerRow) }}
+            </span>
           </div>
         </div>
-        <el-table :data="jddjOrdersList(jddjDrawerRow)" size="mini" empty-text="暂无订单">
-          <el-table-column prop="orderId" :label="$t('browser.jddjOrderId')" min-width="120" />
-          <el-table-column prop="status" :label="$t('browser.jddjOrderStatus')" width="90" />
-          <el-table-column prop="amount" :label="$t('browser.jddjOrderAmount')" width="80" />
-          <el-table-column prop="createdAt" :label="$t('browser.jddjOrderTime')" width="140">
-            <template slot-scope="{ row }">
-              {{ formatJddjTime(row.createdAt) }}
-            </template>
-          </el-table-column>
-        </el-table>
+        <el-tabs v-model="jddjDrawerTab">
+          <el-tab-pane :label="$t('browser.jddjOrdersTitle')" name="orders">
+            <el-table :data="jddjOrdersList(jddjDrawerRow)" size="mini" empty-text="暂无订单">
+              <el-table-column prop="orderId" :label="$t('browser.jddjOrderId')" min-width="120" />
+              <el-table-column prop="status" :label="$t('browser.jddjOrderStatus')" width="90" />
+              <el-table-column prop="amount" :label="$t('browser.jddjOrderAmount')" width="80" />
+              <el-table-column prop="createdAt" :label="$t('browser.jddjOrderTime')" width="140">
+                <template slot-scope="{ row }">
+                  {{ formatJddjTime(row.createdAt) }}
+                </template>
+              </el-table-column>
+            </el-table>
+          </el-tab-pane>
+          <el-tab-pane :label="$t('browser.jddjSubAccountsTitle')" name="subAccounts">
+            <el-table
+              :data="jddjSubAccountsList(jddjDrawerRow)"
+              size="mini"
+              :empty-text="$t('browser.jddjEmpty')"
+            >
+              <el-table-column :label="$t('browser.jddjSubAccountName')" min-width="120">
+                <template slot-scope="{ row }">
+                  {{ row.loginName || row.accountName || '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column :label="$t('browser.jddjOrgCode')" min-width="100">
+                <template slot-scope="{ row }">
+                  {{ row.orgCode || row.accountId || '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column :label="$t('browser.jddjPhone')" width="120">
+                <template slot-scope="{ row }">
+                  {{ row.phone || '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column
+                prop="status"
+                :label="$t('browser.jddjSubAccountStatus')"
+                width="120"
+              />
+            </el-table>
+          </el-tab-pane>
+        </el-tabs>
       </div>
     </el-drawer>
+
+    <el-dialog
+      :title="$t('browser.importProgressTitle')"
+      :visible.sync="importProgressVisible"
+      width="480px"
+      :close-on-click-modal="false"
+      :show-close="!importProgress.running"
+      append-to-body
+      @close="onImportProgressClose"
+    >
+      <div class="import-progress-body">
+        <div class="import-progress-phase">{{ importProgressPhaseLabel }}</div>
+        <div v-if="importProgress.currentName" class="import-progress-name">
+          {{ importProgress.currentName }}
+        </div>
+        <el-progress
+          :percentage="importProgressPercent"
+          :status="
+            importProgress.failed ? 'exception' : importProgress.done ? 'success' : undefined
+          "
+        />
+        <div v-if="importProgress.skippedBatch" class="import-progress-skipped">
+          同批重复已跳过 {{ importProgress.skippedBatch }} 条
+        </div>
+      </div>
+      <span slot="footer">
+        <el-button
+          v-if="importProgress.running"
+          :disabled="importProgress.cancelling"
+          @click="cancelImportProgress"
+        >
+          取消
+        </el-button>
+        <el-button v-else type="primary" @click="importProgressVisible = false">关闭</el-button>
+      </span>
+    </el-dialog>
   </div>
 </template>
 
@@ -1001,9 +1131,10 @@ import {
   runJddjFetch,
   ensureEnvInBridge
 } from '@/api/native'
-import { fetchEnvironments } from '@/api/environment'
+import { fetchEnvironments, fetchMemberOptions, updateEnvironmentMembers } from '@/api/environment'
 import { fetchUserList } from '@/api/system-user'
 import { parseShopIdFromCookies, mergeShopIdIntoSnapshot } from '@lib/jddj-shop-id'
+import { readExcelCookieRows, buildCookieExcelTemplateBuffer } from '@lib/excel-cookie-import'
 import { saveAs } from 'file-saver'
 import waves from '@/directive/waves' // waves directive
 import random from 'random'
@@ -1020,6 +1151,7 @@ import {
   FINGERPRINT_PLATFORMS
 } from '@/utils'
 import Pagination from '@/components/Pagination' // secondary package based on el-pagination
+import { MessageBox } from 'element-ui'
 import TimeZones from '@/utils/timezones.json'
 import Languages from '@/utils/languages.json'
 import SSL from '@/utils/ssl.json'
@@ -1157,6 +1289,25 @@ export default {
       tableHeight: 480,
       jddjDrawerVisible: false,
       jddjDrawerRow: null,
+      jddjDrawerTab: 'orders',
+      duplicateShopIds: {},
+      importDuplicateContinueAll: false,
+      importDuplicateSkipAll: false,
+      importProgressVisible: false,
+      importProgress: {
+        running: false,
+        cancelling: false,
+        cancelled: false,
+        done: false,
+        failed: false,
+        phase: 'parsing',
+        current: 0,
+        total: 0,
+        currentName: '',
+        skippedBatch: 0
+      },
+      jddjScheduleNextAt: null,
+      _jddjScheduleIntervalMs: 30 * 60 * 1000,
       listQuery: {
         page: 1,
         limit: 20,
@@ -1290,7 +1441,8 @@ export default {
       },
       GroupList: [],
       crxOptions: [],
-      ownerOptions: []
+      ownerOptions: [],
+      memberOptions: []
     }
   },
   computed: {
@@ -1300,6 +1452,9 @@ export default {
     isAdmin() {
       const roles = this.$store.getters.roles || []
       return roles.includes('admin')
+    },
+    currentUserId() {
+      return this.$store.getters.userId || ''
     },
     formOwnerDisplay() {
       if (this.dialogStatus === 'create') {
@@ -1311,6 +1466,33 @@ export default {
       }
       // operator 无用户列表时，编辑态回退为当前用户名
       return this.$store.getters.name || mapped || this.$t('browser.ownerUnknown')
+    },
+    importProgressPhaseLabel() {
+      const p = this.importProgress
+      const map = {
+        parsing: this.$t('browser.importProgressParsing'),
+        validating: this.$t('browser.importProgressValidating'),
+        writing: this.$t('browser.importProgressWriting', {
+          current: p.current || 0,
+          total: p.total || 0
+        }),
+        syncing: this.$t('browser.importProgressSyncing'),
+        done: this.$t('browser.importProgressDone')
+      }
+      return map[p.phase] || p.phase || ''
+    },
+    importProgressPercent() {
+      const p = this.importProgress
+      if (p.phase === 'parsing') return 10
+      if (p.phase === 'validating') return 25
+      if (p.phase === 'syncing') return 95
+      if (p.done) return 100
+      if (!p.total) return p.phase === 'writing' ? 30 : 0
+      return Math.min(92, 30 + Math.round(((p.current || 0) / p.total) * 60))
+    },
+    jddjScheduleNextLabel() {
+      if (!this.jddjScheduleNextAt) return ''
+      return `下次刷新: ${this.formatJddjTime(this.jddjScheduleNextAt)}`
     }
   },
   watch: {
@@ -1497,6 +1679,7 @@ export default {
     if (this.isAdmin) {
       await this.loadOwnerOptions()
     }
+    await this.loadMemberOptions()
     this._unsubBrowserExited = onBrowserExited(payload => {
       const id = String((payload && payload.envId) || '')
       if (id && this.list) {
@@ -1572,18 +1755,282 @@ export default {
       return this.formatJddjTime(snap && snap.fetchedAt)
     },
     jddjSummaryTitle(row) {
+      if (!this.jddjHasSnapshot(row)) return this.$t('browser.jddjEmptyHint')
+      if (this.jddjQueryFailed(row)) return this.jddjQueryFailedHint(row)
       const parts = [this.$t('browser.jddjSummaryTooltip')]
       const shopId = this.jddjShopId(row)
       if (shopId) parts.push('门店ID: ' + shopId)
       const status = this.jddjBusinessStatus(row)
-      const time = this.jddjFetchedAt(row)
       if (status) parts.push(status)
-      if (time) parts.push(time)
+      if (this.jddjMaybeOffline(row)) parts.push(this.$t('browser.jddjMaybeOfflineHint'))
       return parts.join(' · ')
     },
     jddjOrdersList(row) {
       const snap = this.getJddjSnapshot(row)
       return (snap && Array.isArray(snap.orders) && snap.orders) || []
+    },
+    jddjSubAccountsList(row) {
+      const snap = this.getJddjSnapshot(row)
+      return (snap && Array.isArray(snap.subAccounts) && snap.subAccounts) || []
+    },
+    jddjPrimarySubAccount(row) {
+      const list = this.jddjSubAccountsList(row)
+      return list.length ? list[0] : null
+    },
+    jddjSubAccountLoginName(row) {
+      const a = this.jddjPrimarySubAccount(row)
+      return (a && (a.loginName || a.accountName)) || ''
+    },
+    jddjSubAccountOrgCode(row) {
+      const a = this.jddjPrimarySubAccount(row)
+      return (a && (a.orgCode || a.accountId)) || ''
+    },
+    jddjSubAccountPhone(row) {
+      const a = this.jddjPrimarySubAccount(row)
+      return (a && a.phone) || ''
+    },
+    jddjSubAccountTooltip(row) {
+      const name = this.jddjSubAccountLoginName(row)
+      const org = this.jddjSubAccountOrgCode(row)
+      const phone = this.jddjSubAccountPhone(row)
+      if (!name && !org && !phone) return this.$t('browser.jddjEmptyHint')
+      const parts = []
+      if (name) parts.push(`${this.$t('browser.jddjSubAccountName')}: ${name}`)
+      if (org) parts.push(`${this.$t('browser.jddjOrgCode')}: ${org}`)
+      if (phone) parts.push(`${this.$t('browser.jddjPhone')}: ${phone}`)
+      return parts.join('\n')
+    },
+    jddjQueryFailed(row) {
+      const snap = this.getJddjSnapshot(row)
+      return !!(snap && snap.ok === false)
+    },
+    jddjQueryFailedHint(row) {
+      const snap = this.getJddjSnapshot(row)
+      const err = snap && snap.error
+      if (err) return `${this.$t('browser.jddjFetchFailedHint')}\n${err}`
+      return this.$t('browser.jddjFetchFailedHint')
+    },
+    jddjSubAccountCount(row) {
+      const snap = this.getJddjSnapshot(row)
+      if (!snap) return 0
+      if (snap.subAccountCount != null) return Number(snap.subAccountCount) || 0
+      return this.jddjSubAccountsList(row).length
+    },
+    jddjLastRefreshAt(row) {
+      const snap = this.getJddjSnapshot(row)
+      return this.formatJddjTime(snap && snap.lastRefreshAt)
+    },
+    jddjMaybeOffline(row) {
+      const snap = this.getJddjSnapshot(row)
+      if (!snap) return false
+      if (!this.isJddjAutoEnabled(row)) return false
+      const last = snap.lastRefreshAt
+      if (!last) return true
+      const ms =
+        Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) ||
+        this._jddjScheduleIntervalMs ||
+        30 * 60 * 1000
+      const staleMs = ms * 2
+      const t = new Date(last).getTime()
+      if (Number.isNaN(t)) return true
+      return Date.now() - t > staleMs
+    },
+    isDuplicateShopId(row) {
+      const sid = this.jddjShopId(row)
+      return !!(sid && this.duplicateShopIds && this.duplicateShopIds[sid])
+    },
+    async refreshDuplicateShopIdsForPage() {
+      const map = {}
+      const ids = [...new Set((this.list || []).map(r => this.jddjShopId(r)).filter(Boolean))]
+      await Promise.all(
+        ids.map(async sid => {
+          try {
+            const envs = await this.findEnvsByShopId(sid)
+            if (envs.length > 1) map[sid] = true
+          } catch {
+            //
+          }
+        })
+      )
+      this.duplicateShopIds = map
+    },
+    dedupeBatchShopIds(items) {
+      const seen = new Set()
+      const kept = []
+      let skipped = 0
+      for (const item of items || []) {
+        const snap = item && item.siteSnapshot && item.siteSnapshot.jddj
+        const sid = snap && snap.shopId != null ? String(snap.shopId).trim() : ''
+        if (!sid) {
+          kept.push(item)
+          continue
+        }
+        if (seen.has(sid)) {
+          skipped += 1
+          continue
+        }
+        seen.add(sid)
+        kept.push(item)
+      }
+      return { items: kept, skipped }
+    },
+    async notifyDuplicateShopIdIfNeeded(row, shopId) {
+      const sid = String(shopId || this.jddjShopId(row) || '').trim()
+      if (!sid) return
+      await this.refreshDuplicateShopIdsForPage()
+      if (this.isDuplicateShopId(row)) {
+        this.$message.warning(`门店 ID ${sid} 与其他环境重复，请检查列表标记`)
+      }
+    },
+    async confirmImportDuplicateShopId(shopId, others) {
+      if (this.importDuplicateSkipAll) return false
+      if (this.importDuplicateContinueAll) return true
+      const ids = others.map(e => e.id).join(', ')
+      return new Promise(resolve => {
+        const h = this.$createElement
+        let settled = false
+        const finish = val => {
+          if (settled) return
+          settled = true
+          resolve(val)
+          try {
+            MessageBox.close()
+          } catch {
+            //
+          }
+        }
+        const msg = h('div', [
+          h('p', null, `已存在相同门店 ID（${shopId}），关联环境：${ids}`),
+          h('div', { style: 'margin-top:12px;display:flex;flex-wrap:wrap;gap:8px' }, [
+            h(
+              'button',
+              {
+                class: 'el-button el-button--primary el-button--mini',
+                on: { click: () => finish(true) }
+              },
+              '继续本条'
+            ),
+            h(
+              'button',
+              {
+                class: 'el-button el-button--mini',
+                on: {
+                  click: () => {
+                    this.importDuplicateContinueAll = true
+                    finish(true)
+                  }
+                }
+              },
+              '全部继续'
+            ),
+            h(
+              'button',
+              {
+                class: 'el-button el-button--mini',
+                on: { click: () => finish(false) }
+              },
+              '跳过本条'
+            ),
+            h(
+              'button',
+              {
+                class: 'el-button el-button--mini',
+                on: {
+                  click: () => {
+                    this.importDuplicateSkipAll = true
+                    finish(false)
+                  }
+                }
+              },
+              '全部跳过'
+            )
+          ])
+        ])
+        this.$msgbox({
+          title: '门店 ID 重复提示',
+          message: msg,
+          showConfirmButton: false,
+          showCancelButton: false,
+          closeOnClickModal: false,
+          beforeClose: (action, instance, done) => {
+            if (!settled && action === 'close') finish(false)
+            done()
+          }
+        }).catch(() => finish(false))
+      })
+    },
+    async filterImportItemsByShopId(items) {
+      const filtered = []
+      for (const item of items || []) {
+        if (this.importProgress.cancelled) break
+        const ok = await this.confirmIfDuplicateShopId(item, { importContext: true })
+        if (ok) filtered.push(item)
+      }
+      return filtered
+    },
+    resetImportProgress() {
+      return {
+        running: true,
+        cancelling: false,
+        cancelled: false,
+        done: false,
+        failed: false,
+        phase: 'parsing',
+        current: 0,
+        total: 0,
+        currentName: '',
+        skippedBatch: 0
+      }
+    },
+    cancelImportProgress() {
+      if (!this.importProgress.running) return
+      this.importProgress.cancelling = true
+      this.importProgress.cancelled = true
+    },
+    onImportProgressClose() {
+      if (this.importProgress.running) {
+        this.cancelImportProgress()
+      }
+    },
+    async runImportWithProgress(task) {
+      this.importDuplicateContinueAll = false
+      this.importDuplicateSkipAll = false
+      this.importProgress = this.resetImportProgress()
+      this.importProgressVisible = true
+      let notifyPayload = null
+      try {
+        notifyPayload = await task()
+        if (this.importProgress.cancelled) {
+          this.importProgress.phase = 'done'
+          this.$message.warning(this.$t('browser.importProgressCancelled'))
+        } else if (!this.importProgress.failed) {
+          this.importProgress.phase = 'syncing'
+          await this.reloadGroupList()
+          await this.getList()
+          this.importProgress.phase = 'done'
+          this.importProgress.done = true
+          if (notifyPayload) {
+            this.$notify(notifyPayload)
+          }
+        }
+      } catch (ex) {
+        console.error('[import]', ex)
+        this.importProgress.failed = true
+        chromeSend('appendUiLog', {
+          level: 'ERROR',
+          message: 'import failed',
+          meta: { error: ex && ex.message ? ex.message : String(ex) }
+        }).catch(() => {})
+        this.$notify({
+          title: '导入失败',
+          message: `${ex.message}`,
+          type: 'error',
+          duration: 5000
+        })
+      } finally {
+        this.importProgress.running = false
+        this.importProgress.cancelling = false
+      }
     },
     formatJddjTime(value) {
       if (!value) return ''
@@ -1594,8 +2041,9 @@ export default {
         d.getMinutes()
       )}`
     },
-    openJddjOrdersDrawer(row) {
+    openJddjOrdersDrawer(row, tab = 'orders') {
       this.jddjDrawerRow = row
+      this.jddjDrawerTab = tab === 'subAccounts' ? 'subAccounts' : 'orders'
       this.jddjDrawerVisible = true
     },
     applyJddjResultToRow(row, result) {
@@ -1639,6 +2087,9 @@ export default {
           }
         } else if (!silent) {
           this.$message.success(this.$t('browser.jddjFetchSuccess'))
+        }
+        if (snap && snap.shopId) {
+          await this.notifyDuplicateShopIdIfNeeded(row, snap.shopId)
         }
         try {
           const status = await getProfileSyncStatus(envId)
@@ -1743,7 +2194,10 @@ export default {
         return
       }
       const ms = Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) || 30 * 60 * 1000
+      this._jddjScheduleIntervalMs = ms
+      this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
       this._jddjScheduleTimer = setInterval(() => {
+        this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
         this.runJddjScheduleTick().catch(err => {
           console.warn('[jddj] schedule tick error', err)
           this.appendNativeLog('WARN', 'jddj.schedule.tick.error', {
@@ -1751,7 +2205,10 @@ export default {
           })
         })
       }, ms)
-      this.appendNativeLog('INFO', 'jddj.schedule.start', { intervalMs: ms })
+      this.appendNativeLog('INFO', 'jddj.schedule.start', {
+        intervalMs: ms,
+        nextExpectedAt: this.jddjScheduleNextAt
+      })
     },
     stopJddjSchedule() {
       if (this._jddjScheduleTimer) {
@@ -1775,9 +2232,11 @@ export default {
         }
         const enabled = (all || []).filter(item => this.isJddjAutoEnabled(item))
         const envIds = enabled.map(e => String(e.id))
+        const nextExpectedAt = this.jddjScheduleNextAt
         this.appendNativeLog('INFO', 'jddj.schedule.tick', {
           enabledCount: enabled.length,
-          envIds
+          envIds,
+          nextExpectedAt
         })
         for (const env of enabled) {
           const row = (this.list || []).find(r => String(r.id) === String(env.id)) || env
@@ -1795,7 +2254,8 @@ export default {
         this.appendNativeLog('INFO', 'jddj.schedule.tick.end', {
           ok,
           fail,
-          elapsedMs: Date.now() - startedAt
+          elapsedMs: Date.now() - startedAt,
+          nextExpectedAt: this.jddjScheduleNextAt
         })
         this._jddjScheduleRunning = false
       }
@@ -1866,6 +2326,9 @@ export default {
           console.warn('[browser] processUpdateData background failed:', err)
         })
         this.loadSyncStatuses()
+        this.refreshDuplicateShopIdsForPage().catch(err => {
+          console.warn('[shopId] duplicate page scan failed', err)
+        })
       }, 300)
     },
     async loadSyncStatuses() {
@@ -2565,6 +3028,9 @@ export default {
           : ''
       const others = existing.filter(e => String(e.id) !== excludeId)
       if (!others.length) return true
+      if (options.importContext) {
+        return await this.confirmImportDuplicateShopId(shopId, others)
+      }
       const ids = others.map(e => e.id).join(', ')
       try {
         await this.$confirm(
@@ -2590,11 +3056,63 @@ export default {
         this.ownerOptions = []
       }
     },
+    async loadMemberOptions() {
+      try {
+        const res = await fetchMemberOptions()
+        this.memberOptions = res.data || []
+      } catch (err) {
+        console.warn('[members] load options failed', err)
+        this.memberOptions = []
+      }
+    },
     ownerDisplayName(ownerId) {
       if (!ownerId) return ''
       const u = (this.ownerOptions || []).find(x => String(x.id) === String(ownerId))
       if (u) return u.name || u.username || ownerId
+      const m = (this.memberOptions || []).find(x => String(x.id) === String(ownerId))
+      if (m) return m.name || m.username || ownerId
       return String(ownerId)
+    },
+    canEditMembers(row) {
+      if (!row) return false
+      if (this.isAdmin) return true
+      const uid = this.currentUserId
+      return !!(uid && String(row.ownerId) === String(uid))
+    },
+    membersDisplay(row) {
+      const list = (row && row.members) || []
+      if (list.length) {
+        return list
+          .map(m => m.username || m.name || m.id)
+          .filter(Boolean)
+          .join('、')
+      }
+      const ids = row && row.memberIds
+      if (Array.isArray(ids) && ids.length) {
+        return ids
+          .map(id => {
+            const u = (this.memberOptions || []).find(x => String(x.id) === String(id))
+            return (u && (u.username || u.name)) || id
+          })
+          .join('、')
+      }
+      return '—'
+    },
+    async handleMembersChange(row, ids) {
+      const prev = Array.isArray(row.memberIds) ? [...row.memberIds] : []
+      const nextIds = (ids || [])
+        .map(id => String(id))
+        .filter(id => id && String(id) !== String(row.ownerId))
+      this.$set(row, 'memberIds', nextIds)
+      try {
+        const res = await updateEnvironmentMembers(row.id, nextIds)
+        const data = (res && res.data) || {}
+        this.$set(row, 'memberIds', data.memberIds || nextIds)
+        if (data.members) this.$set(row, 'members', data.members)
+      } catch (err) {
+        this.$set(row, 'memberIds', prev)
+        this.$message.error((err && err.message) || '更新成员失败')
+      }
     },
     handleUpdate(row) {
       this.resetForm()
@@ -2707,11 +3225,14 @@ export default {
       const id = String(row.id)
       this._launchingIds.add(id)
       this.$set(row, 'runLoading', true)
+      this.$set(row, 'runLoadingStage', this.$t('browser.launchStagePrepare'))
       // spawn 很快；站点云拉取已从启动路径移除，60s 足够
       try {
         await ensureEnvInBridge(id)
+        this.$set(row, 'runLoadingStage', this.$t('browser.launchStageStart'))
         const ret = await chromeSendTimeout('launchBrowser', 60000, id)
         this.$set(row, 'runLoading', false)
+        this.$delete(row, 'runLoadingStage')
         this.$set(row, 'isRunning', true)
         if (ret && ret.debuggingPort) {
           this.$set(row, 'debuggingPort', ret.debuggingPort)
@@ -2736,6 +3257,7 @@ export default {
           meta: { envId: id, error: tip }
         }).catch(() => {})
         this.$set(row, 'runLoading', false)
+        this.$delete(row, 'runLoadingStage')
         this.$set(row, 'isRunning', false)
         this.$set(row, 'debuggingPort', null)
         this._launchingIds.delete(id)
@@ -2818,52 +3340,113 @@ export default {
     onImport({ raw: file }) {
       const reader = new FileReader()
       reader.onload = async e => {
-        const jsonStr = e.target.result
-
-        let json
-        try {
-          json = JSON.parse(jsonStr)
+        await this.runImportWithProgress(async () => {
+          this.importProgress.phase = 'parsing'
+          const jsonStr = e.target.result
+          const json = JSON.parse(jsonStr)
           if (!Array.isArray(json)) {
             throw new Error('导入文件必须是环境数组 JSON')
           }
+          this.importProgress.phase = 'validating'
           const groupNames = json
             .map(item => (item && item.group != null ? String(item.group).trim() : ''))
             .filter(Boolean)
           await this.ensureGroupsExist(groupNames)
-          const items = json.map(item => this.normalizeImportItem(item))
-          for (const item of items) {
-            const ok = await this.confirmIfDuplicateShopId(item)
-            if (!ok) {
-              throw new Error('已取消导入（门店 ID 重复）')
-            }
+          let items = json.map(item => this.normalizeImportItem(item))
+          const deduped = this.dedupeBatchShopIds(items)
+          items = deduped.items
+          this.importProgress.skippedBatch = deduped.skipped
+          items = await this.filterImportItemsByShopId(items)
+          if (!items.length) {
+            throw new Error('没有可导入的环境（已全部跳过或取消）')
           }
-          const { created } = await batchAddBrowsers(items, this.$t('browser.browser'))
+          this.importProgress.total = items.length
+          this.importProgress.phase = 'writing'
+          const { created } = await batchAddBrowsers(items, this.$t('browser.browser'), {
+            skipCrx: true,
+            onProgress: p => {
+              if (p && p.phase) this.importProgress.phase = p.phase
+              if (p && p.current != null) this.importProgress.current = p.current
+              if (p && p.total != null) this.importProgress.total = p.total
+            }
+          })
           const count = (created && created.length) || items.length
-
-          await this.reloadGroupList()
-          await this.getList()
-          this.$notify({
+          return {
             title: this.$t('browser.success'),
             message: `导入${count}条数据`,
             type: 'success',
             duration: 3000
-          })
-        } catch (ex) {
-          console.error('[onImport]', ex)
-          chromeSend('appendUiLog', {
-            level: 'ERROR',
-            message: 'onImport failed',
-            meta: { error: ex && ex.message ? ex.message : String(ex) }
-          }).catch(() => {})
-          this.$notify({
-            title: '导入失败',
-            message: `${ex.message}`,
-            type: 'error',
-            duration: 3000
-          })
-        }
+          }
+        })
       }
       reader.readAsText(file)
+    },
+    onImportExcel({ raw: file }) {
+      const reader = new FileReader()
+      reader.onload = async e => {
+        await this.runImportWithProgress(async () => {
+          this.importProgress.phase = 'parsing'
+          const { rows, errors } = readExcelCookieRows(e.target.result)
+          if (!rows.length) {
+            throw new Error(
+              (errors && errors.length && errors.join('\n')) ||
+                this.$t('browser.import.cookieExcelNoRows')
+            )
+          }
+          this.importProgress.phase = 'validating'
+          const defaultHomepage =
+            (this.getDefaultForm().homepage && this.getDefaultForm().homepage.value) ||
+            'https://store.jddj.com/'
+          const rawItems = rows.map(row => ({
+            name: row.shopName,
+            homepage: { mode: 1, value: row.homepage || defaultHomepage },
+            cookie: { jsonStr: row.cookieRaw }
+          }))
+          let items = rawItems.map(item => this.normalizeImportItem(item))
+          const deduped = this.dedupeBatchShopIds(items)
+          items = deduped.items
+          this.importProgress.skippedBatch = deduped.skipped
+          items = await this.filterImportItemsByShopId(items)
+          if (!items.length) {
+            throw new Error(this.$t('browser.import.cookieExcelCancelled'))
+          }
+          this.importProgress.total = items.length
+          this.importProgress.phase = 'writing'
+          const { created } = await batchAddBrowsers(items, this.$t('browser.browser'), {
+            skipCrx: true,
+            onProgress: p => {
+              if (p && p.phase) this.importProgress.phase = p.phase
+              if (p && p.current != null) this.importProgress.current = p.current
+              if (p && p.total != null) this.importProgress.total = p.total
+            }
+          })
+          const count = (created && created.length) || items.length
+          let message = this.$t('browser.import.cookieExcelSuccess', { count })
+          if (errors.length) {
+            const skipped = errors.slice(0, 5).join('\n')
+            message += `\n${skipped}`
+            if (errors.length > 5) {
+              message += `\n${this.$t('browser.import.cookieExcelSkippedMore', {
+                total: errors.length
+              })}`
+            }
+          }
+          return {
+            title: this.$t('browser.success'),
+            message,
+            type: 'success',
+            duration: 5000
+          }
+        })
+      }
+      reader.readAsArrayBuffer(file)
+    },
+    downloadCookieExcelTemplate() {
+      const buf = buildCookieExcelTemplateBuffer()
+      const blob = new Blob([buf], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      })
+      saveAs(blob, 'cookie-import-template.xlsx')
     },
     async reloadGroupList() {
       const list = await getGroupList()
@@ -3117,51 +3700,73 @@ export default {
         return
       }
 
-      this.$confirm(
-        this.$t('browser.delete_confirm').replace(
-          '${name}',
-          this.selectedRows.map(row => row.name).join(', ')
-        )
-      )
-        .then(async () => {
-          this.batchBusy = true
-          const rows = this.selectedRows.slice()
-          rows.forEach(row => this.$set(row, 'deleteLoading', true))
-          try {
-            const result = await batchDeleteBrowsers(rows.map(row => row.id))
-            ;(result.deleted || []).forEach(id => {
-              this.$delete(this.selectedIdSet, String(id))
-            })
-            this.syncSelectedRowsFromList()
-            await this.refreshList()
-            const deleted = (result && result.deleted && result.deleted.length) || 0
-            const failed = (result && result.failed && result.failed.length) || 0
-            if (failed > 0) {
-              this.$notify({
-                title: '部分失败',
-                message: `删除成功 ${deleted} 条，失败 ${failed} 条`,
-                type: 'warning',
-                duration: 3000
-              })
-            } else {
-              this.$notify({
-                title: this.$t('browser.success'),
-                message: `${deleted} ` + this.$t('browser.delete') + this.$t('browser.success'),
-                type: 'success',
-                duration: 2000
-              })
-            }
-          } catch (error) {
-            console.error('Error during batch delete:', error)
-            this.$message.error(
-              '批量删除失败: ' + (error && error.message ? error.message : String(error))
-            )
-          } finally {
-            rows.forEach(row => this.$set(row, 'deleteLoading', false))
-            this.batchBusy = false
+      let mode = 'fast'
+      try {
+        await this.$confirm(
+          `${this.$t('browser.delete_confirm').replace(
+            '${name}',
+            this.selectedRows.map(row => row.name).join(', ')
+          )}\n\n${this.$t(
+            'browser.batchDeleteFast'
+          )}：仅删数据库与本地目录，不同步快照。\n${this.$t(
+            'browser.batchDeleteFull'
+          )}：关闭运行中环境并上传快照。`,
+          '批量删除',
+          {
+            confirmButtonText: this.$t('browser.batchDeleteFast'),
+            cancelButtonText: this.$t('browser.batchDeleteFull'),
+            distinguishCancelAndClose: true,
+            type: 'warning'
           }
+        )
+        mode = 'fast'
+      } catch (action) {
+        if (action === 'cancel') mode = 'full'
+        else return
+      }
+
+      this.batchBusy = true
+      const rows = this.selectedRows.slice()
+      rows.forEach(row => this.$set(row, 'deleteLoading', true))
+      try {
+        const result = await batchDeleteBrowsers(
+          rows.map(row => row.id),
+          { mode }
+        )
+        ;(result.deleted || []).forEach(id => {
+          this.$delete(this.selectedIdSet, String(id))
         })
-        .catch(() => {})
+        this.syncSelectedRowsFromList()
+        await this.refreshList()
+        const deleted = (result && result.deleted && result.deleted.length) || 0
+        const failed = (result && result.failed && result.failed.length) || 0
+        const modeLabel =
+          mode === 'fast' ? this.$t('browser.batchDeleteFast') : this.$t('browser.batchDeleteFull')
+        if (failed > 0) {
+          this.$notify({
+            title: '部分失败',
+            message: `[${modeLabel}] 删除成功 ${deleted} 条，失败 ${failed} 条`,
+            type: 'warning',
+            duration: 3000
+          })
+        } else {
+          this.$notify({
+            title: this.$t('browser.success'),
+            message:
+              `[${modeLabel}] ${deleted} ` + this.$t('browser.delete') + this.$t('browser.success'),
+            type: 'success',
+            duration: 2000
+          })
+        }
+      } catch (error) {
+        console.error('Error during batch delete:', error)
+        this.$message.error(
+          '批量删除失败: ' + (error && error.message ? error.message : String(error))
+        )
+      } finally {
+        rows.forEach(row => this.$set(row, 'deleteLoading', false))
+        this.batchBusy = false
+      }
     },
     async showSettingsDialog() {
       const store = await getGlobalData()
@@ -3423,6 +4028,90 @@ export default {
   padding: 0;
   min-height: 28px;
   flex-wrap: nowrap;
+}
+
+.jddj-subaccount-cell {
+  cursor: pointer;
+  text-align: left;
+  padding: 0 4px;
+  min-width: 0;
+}
+
+.jddj-subaccount-name {
+  font-size: 12px;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jddj-subaccount-meta {
+  font-size: 11px;
+  color: #909399;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.jddj-cell-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.jddj-meta-line {
+  font-size: 11px;
+  color: #909399;
+  line-height: 1.3;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jddj-sub-count {
+  cursor: pointer;
+  color: #409eff;
+}
+
+.jddj-offline-tag {
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.shop-id-dup-tag {
+  margin-left: 4px;
+}
+
+.jddj-schedule-next {
+  font-size: 12px;
+  color: #909399;
+  margin-right: 8px;
+}
+
+.import-progress-body {
+  padding: 8px 0;
+}
+
+.import-progress-phase {
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.import-progress-name {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #606266;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-progress-skipped {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #e6a23c;
 }
 
 .jddj-cell.is-loading {

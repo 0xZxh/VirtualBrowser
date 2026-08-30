@@ -3,6 +3,8 @@ import { EnvironmentRecord } from '../../environments/environment.types'
 export type EnvironmentListFilter = {
   tenantId?: string
   ownerId?: string
+  /** Match ownerId OR memberIds contains this user id */
+  accessibleBy?: string
   /** Exact group name; empty/undefined = all.「默认分组」also matches empty group. */
   group?: string
   /** Match name, envId, or jddj shopId (substring) */
@@ -24,6 +26,7 @@ export type EnvironmentPageOptions = {
 export type EnvironmentGroupCountFilter = {
   tenantId?: string
   ownerId?: string
+  accessibleBy?: string
 }
 
 export type EnvironmentGroupCount = {
@@ -35,6 +38,7 @@ export type EnvironmentGroupCount = {
 export type EnvironmentHomepageOptionsFilter = {
   tenantId?: string
   ownerId?: string
+  accessibleBy?: string
 }
 
 export interface EnvironmentRepository {

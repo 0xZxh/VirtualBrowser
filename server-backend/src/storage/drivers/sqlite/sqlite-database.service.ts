@@ -40,6 +40,7 @@ export class SqliteDatabaseService implements OnModuleDestroy {
         tenant_id TEXT NOT NULL DEFAULT '1',
         name TEXT NOT NULL,
         group_name TEXT NOT NULL DEFAULT '',
+        member_ids TEXT NOT NULL DEFAULT '[]',
         payload TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -50,7 +51,15 @@ export class SqliteDatabaseService implements OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_environments_owner_group ON environments(owner_id, group_name);
       CREATE INDEX IF NOT EXISTS idx_environments_tenant_group ON environments(tenant_id, group_name);
     `)
+    this.ensureEnvironmentMemberIdsColumn()
     console.log(`[storage] SQLite: ${dbPath}`)
+  }
+
+  private ensureEnvironmentMemberIdsColumn() {
+    const cols = this.db.prepare(`PRAGMA table_info(environments)`).all() as Array<{ name: string }>
+    if (!cols.some(c => c.name === 'member_ids')) {
+      this.db.exec(`ALTER TABLE environments ADD COLUMN member_ids TEXT NOT NULL DEFAULT '[]'`)
+    }
   }
 
   onModuleDestroy() {

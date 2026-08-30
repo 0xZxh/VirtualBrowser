@@ -1,5 +1,8 @@
 import { Injectable } from '@nestjs/common'
-import { EnvironmentRecord } from '../../../environments/environment.types'
+import {
+  EnvironmentRecord,
+  normalizeMemberIds
+} from '../../../environments/environment.types'
 import {
   EnvironmentGroupCount,
   EnvironmentGroupCountFilter,
@@ -64,8 +67,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
   ): Promise<EnvironmentGroupCount[]> {
     const counts = new Map<string, number>()
     for (const row of this.store.readEnvironments()) {
-      if (filter.tenantId && row.tenantId !== filter.tenantId) continue
-      if (filter.ownerId && row.ownerId !== filter.ownerId) continue
+      if (!this.matchesScope(row, filter)) continue
       const g = String(row.group || '').trim()
       counts.set(g, (counts.get(g) || 0) + 1)
     }
@@ -77,8 +79,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
   ): Promise<string[]> {
     const set = new Set<string>()
     for (const row of this.store.readEnvironments()) {
-      if (filter.tenantId && row.tenantId !== filter.tenantId) continue
-      if (filter.ownerId && row.ownerId !== filter.ownerId) continue
+      if (!this.matchesScope(row, filter)) continue
       const mapped = this.mapRow(row)
       const hp = mapped.payload && (mapped.payload as { homepage?: unknown }).homepage
       const val =
@@ -118,6 +119,10 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
       ...patch,
       envId: current.envId,
       tenantId: patch.tenantId ?? current.tenantId,
+      memberIds:
+        patch.memberIds !== undefined
+          ? normalizeMemberIds(patch.memberIds)
+          : normalizeMemberIds(current.memberIds),
       updatedAt: new Date().toISOString()
     }
     rows[idx] = this.toRow(next)
@@ -133,6 +138,26 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
     return true
   }
 
+  private matchesAccessibleBy(
+    row: { ownerId: string; memberIds?: string[] },
+    userId: string
+  ): boolean {
+    if (row.ownerId === userId) return true
+    return normalizeMemberIds(row.memberIds).includes(userId)
+  }
+
+  private matchesScope(
+    row: JsonEnvironmentRow,
+    filter: { tenantId?: string; ownerId?: string; accessibleBy?: string }
+  ): boolean {
+    if (filter.tenantId && row.tenantId !== filter.tenantId) return false
+    if (filter.accessibleBy) {
+      return this.matchesAccessibleBy(row, filter.accessibleBy)
+    }
+    if (filter.ownerId && row.ownerId !== filter.ownerId) return false
+    return true
+  }
+
   private filterRows(
     filter: EnvironmentListFilter,
     sortBy: 'id' | 'createdAt' = 'id',
@@ -141,8 +166,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
     const q = filter.q != null ? String(filter.q).trim().toLowerCase() : ''
     const shopIdFilter = filter.shopId != null ? String(filter.shopId).trim() : ''
     const rows = this.store.readEnvironments().filter(row => {
-      if (filter.tenantId && row.tenantId !== filter.tenantId) return false
-      if (filter.ownerId && row.ownerId !== filter.ownerId) return false
+      if (!this.matchesScope(row, filter)) return false
       if (filter.group && !matchesGroupFilter(row.group, filter.group)) return false
       const rowShopId = extractJddjShopId(row.payload || {})
       if (shopIdFilter && rowShopId !== shopIdFilter) return false
@@ -173,6 +197,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
       tenantId: row.tenantId,
       name: row.name,
       group: row.group,
+      memberIds: normalizeMemberIds(row.memberIds),
       payload: row.payload || {},
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
@@ -186,6 +211,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
       tenantId: record.tenantId,
       name: record.name,
       group: record.group,
+      memberIds: normalizeMemberIds(record.memberIds),
       payload: record.payload || {},
       createdAt: record.createdAt,
       updatedAt: record.updatedAt

@@ -1,16 +1,20 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Inject,
   Injectable,
   NotFoundException
 } from '@nestjs/common'
-import { ENVIRONMENT_REPOSITORY } from '../storage/storage.constants'
+import { ENVIRONMENT_REPOSITORY, USER_REPOSITORY } from '../storage/storage.constants'
 import { EnvironmentRepository } from '../storage/interfaces/environment.repository'
+import { UserRepository } from '../storage/interfaces/user.repository'
 import { UserRecord } from '../users/user.types'
 import {
   BrowserEnvironmentItem,
   EnvironmentRecord,
   fromBrowserItem,
+  isEnvironmentAccessible,
+  normalizeMemberIds,
   toBrowserItem
 } from './environment.types'
 import {
@@ -24,7 +28,10 @@ export const DEFAULT_GROUP_NAME = '默认分组'
 
 @Injectable()
 export class EnvironmentsService {
-  constructor(@Inject(ENVIRONMENT_REPOSITORY) private envRepository: EnvironmentRepository) {}
+  constructor(
+    @Inject(ENVIRONMENT_REPOSITORY) private envRepository: EnvironmentRepository,
+    @Inject(USER_REPOSITORY) private userRepository: UserRepository
+  ) {}
 
   isAdmin(user: UserRecord): boolean {
     return user.roles.includes('admin')
@@ -45,7 +52,7 @@ export class EnvironmentsService {
   async listGroupsForUser(user: UserRecord): Promise<Array<{ id: number; name: string; count: number }>> {
     const filter = this.isAdmin(user)
       ? { tenantId: user.tenantId }
-      : { ownerId: user.id }
+      : { tenantId: user.tenantId, accessibleBy: user.id }
     const rows = await this.envRepository.countByGroup(filter)
     const counts = new Map<string, number>()
     for (const row of rows) {
@@ -86,7 +93,10 @@ export class EnvironmentsService {
   async listForUser(user: UserRecord): Promise<BrowserEnvironmentItem[]> {
     const records = this.isAdmin(user)
       ? await this.envRepository.findByTenant(user.tenantId)
-      : await this.envRepository.findByOwner(user.id)
+      : await this.envRepository.findPage(
+          { tenantId: user.tenantId, accessibleBy: user.id },
+          { skip: 0, limit: 10000, sortBy: 'id', sortOrder: 'asc' }
+        )
     return records.map(toBrowserItem)
   }
 
@@ -94,7 +104,7 @@ export class EnvironmentsService {
   async listHomepageOptions(user: UserRecord): Promise<{ items: string[] }> {
     const filter = this.isAdmin(user)
       ? { tenantId: user.tenantId }
-      : { ownerId: user.id }
+      : { tenantId: user.tenantId, accessibleBy: user.id }
     const fromDb = await this.envRepository.listDistinctHomepages(filter)
     const set = new Set<string>([DEFAULT_HOMEPAGE])
     for (const u of fromDb) {
@@ -137,7 +147,7 @@ export class EnvironmentsService {
             tenantId: user.tenantId,
             ...(ownerIdQuery ? { ownerId: ownerIdQuery } : {})
           }
-        : { ownerId: user.id }),
+        : { tenantId: user.tenantId, accessibleBy: user.id }),
       ...(group ? { group } : {}),
       ...(q ? { q } : {}),
       ...(shopId ? { shopId } : {})
@@ -153,7 +163,51 @@ export class EnvironmentsService {
       this.envRepository.count(filter)
     ])
 
-    return { items: records.map(toBrowserItem), total }
+    const userIds = new Set<string>()
+    for (const record of records) {
+      const oid = String(record.ownerId || '').trim()
+      if (oid) userIds.add(oid)
+      for (const mid of normalizeMemberIds(record.memberIds)) {
+        userIds.add(mid)
+      }
+    }
+    const userEntries = await Promise.all(
+      [...userIds].map(async id => {
+        const u = await this.userRepository.findById(id)
+        return [id, u] as const
+      })
+    )
+    const userMap = new Map(
+      userEntries.filter(([, u]) => u != null) as Array<[string, UserRecord]>
+    )
+
+    const items = records.map(record => {
+      const item = toBrowserItem(record)
+      const owner = userMap.get(String(record.ownerId || ''))
+      const memberIdList = [
+        ...new Set([
+          String(record.ownerId || '').trim(),
+          ...normalizeMemberIds(record.memberIds)
+        ].filter(Boolean))
+      ]
+      const members = memberIdList.map(id => {
+        const u = userMap.get(id)
+        return {
+          id,
+          username: u?.username ?? '',
+          name: u?.name ?? ''
+        }
+      })
+      return {
+        ...item,
+        memberIds: normalizeMemberIds(record.memberIds),
+        ownerUsername: owner?.username ?? '',
+        ownerName: owner?.name ?? '',
+        members
+      }
+    })
+
+    return { items, total }
   }
 
   /**
@@ -243,11 +297,88 @@ export class EnvironmentsService {
       return record
     }
 
-    if (record.ownerId !== user.id) {
+    if (!isEnvironmentAccessible(record, user.id)) {
       throw new ForbiddenException({ code: 403, message: '无权访问该环境', envId })
     }
 
     return record
+  }
+
+  /** Same-tenant users for member multi-select (no secrets). */
+  async listMemberOptions(
+    user: UserRecord
+  ): Promise<Array<{ id: string; username: string; name: string }>> {
+    const all = await this.userRepository.findAll()
+    return all
+      .filter(u => u.tenantId === user.tenantId && !u.disabled)
+      .map(u => ({
+        id: u.id,
+        username: u.username,
+        name: u.name
+      }))
+      .sort((a, b) => a.username.localeCompare(b.username, 'zh'))
+  }
+
+  /**
+   * Set extra memberIds. Admin: any env in tenant. Owner: only own envs.
+   * Owner always retains access even if not listed in memberIds.
+   */
+  async updateMembers(
+    user: UserRecord,
+    envId: string,
+    memberIdsRaw: unknown
+  ): Promise<BrowserEnvironmentItem> {
+    const record = await this.envRepository.findByEnvIdAndTenant(envId, user.tenantId)
+    if (!record) {
+      throw new NotFoundException({ code: 404, message: '环境不存在', envId })
+    }
+
+    const canAssign =
+      this.isAdmin(user) || (!this.isAdmin(user) && record.ownerId === user.id)
+    if (!canAssign) {
+      throw new ForbiddenException({ code: 403, message: '无权分配该环境成员', envId })
+    }
+
+    let memberIds = normalizeMemberIds(memberIdsRaw)
+    // Owner access is via ownerId; keep them out of memberIds to avoid duplication noise
+    memberIds = memberIds.filter(id => id !== record.ownerId)
+
+    const tenantUsers = await this.userRepository.findAll()
+    const byId = new Map(tenantUsers.map(u => [u.id, u]))
+    for (const id of memberIds) {
+      const u = byId.get(id)
+      if (!u || u.tenantId !== user.tenantId) {
+        throw new BadRequestException({ code: 400, message: `无效成员: ${id}` })
+      }
+      if (u.disabled) {
+        throw new BadRequestException({ code: 400, message: `成员已禁用: ${u.username}` })
+      }
+    }
+
+    const updated = await this.envRepository.update(envId, { memberIds })
+    if (!updated) {
+      throw new NotFoundException({ code: 404, message: '环境不存在', envId })
+    }
+
+    const item = toBrowserItem(updated)
+    const memberIdList = [
+      ...new Set([updated.ownerId, ...normalizeMemberIds(updated.memberIds)].filter(Boolean))
+    ]
+    const members = await Promise.all(
+      memberIdList.map(async id => {
+        const u = await this.userRepository.findById(id)
+        return {
+          id,
+          username: u?.username ?? '',
+          name: u?.name ?? ''
+        }
+      })
+    )
+    return {
+      ...item,
+      memberIds: normalizeMemberIds(updated.memberIds),
+      members
+    }
   }
 
   private async nextEnvId(tenantId: string): Promise<string> {
@@ -273,7 +404,8 @@ export class EnvironmentsService {
     const record = fromBrowserItem(
       {
         ...prepared,
-        id: Number(envId)
+        id: Number(envId),
+        memberIds: []
       },
       user.id,
       user.tenantId,
@@ -319,7 +451,8 @@ export class EnvironmentsService {
       name: next.name,
       group: next.group,
       payload: next.payload,
-      ownerId: next.ownerId
+      ownerId: next.ownerId,
+      memberIds: current.memberIds
     })
 
     if (!updated) {
@@ -392,13 +525,26 @@ export class EnvironmentsService {
     user: UserRecord,
     items: BrowserEnvironmentItem[]
   ): Promise<{ created: BrowserEnvironmentItem[] }> {
-    const created: BrowserEnvironmentItem[] = []
+    const list = items || []
+    if (!list.length) return { created: [] }
+    const CONCURRENCY = 5
     let nextId = (await this.envRepository.getMaxEnvId(user.tenantId)) + 1
-    for (const item of items || []) {
-      const envId = String(nextId++)
-      created.push(await this.createWithEnvId(user, item || {}, envId))
+    const idQueue = list.map(() => String(nextId++))
+    const created: BrowserEnvironmentItem[] = new Array(list.length)
+    let cursor = 0
+
+    const worker = async () => {
+      while (cursor < list.length) {
+        const idx = cursor++
+        const envId = idQueue[idx]
+        created[idx] = await this.createWithEnvId(user, list[idx] || {}, envId)
+      }
     }
-    return { created }
+
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, list.length) }, () => worker())
+    )
+    return { created: created.filter(Boolean) }
   }
 
   async removeBatch(
@@ -486,7 +632,7 @@ export class EnvironmentsService {
         ...(item as Record<string, unknown>)
       }) as BrowserEnvironmentItem
       const record = fromBrowserItem(
-        { ...prepared, id: envId },
+        { ...prepared, id: envId, memberIds: [] },
         user.id,
         user.tenantId,
         envId

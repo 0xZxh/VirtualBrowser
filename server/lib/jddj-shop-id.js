@@ -47,11 +47,14 @@ function normalizeCookieList(cookies) {
       if (Array.isArray(parsed)) return parsed.filter(c => c && typeof c === 'object')
     } catch {
       // name=value; name2=value2
-      return s.split(/;\s*/).map(part => {
-        const eq = part.indexOf('=')
-        if (eq <= 0) return null
-        return { name: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() }
-      }).filter(Boolean)
+      return s
+        .split(/;\s*/)
+        .map(part => {
+          const eq = part.indexOf('=')
+          if (eq <= 0) return null
+          return { name: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() }
+        })
+        .filter(Boolean)
     }
   }
   return []

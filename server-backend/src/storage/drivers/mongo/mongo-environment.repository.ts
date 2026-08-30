@@ -2,7 +2,10 @@ import { Injectable } from '@nestjs/common'
 import { InjectModel } from '@nestjs/mongoose'
 import { FilterQuery, Model } from 'mongoose'
 import { Environment, EnvironmentDocument } from '../../../environments/environment.schema'
-import { EnvironmentRecord } from '../../../environments/environment.types'
+import {
+  EnvironmentRecord,
+  normalizeMemberIds
+} from '../../../environments/environment.types'
 import {
   EnvironmentGroupCount,
   EnvironmentGroupCountFilter,
@@ -55,7 +58,6 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
       return docs.map(doc => this.mapDoc(doc))
     }
 
-    // Numeric envId sort (string envId alone sorts "10" before "2")
     const match = this.buildQuery(filter)
     const rows = await this.envModel.aggregate([
       { $match: match },
@@ -80,9 +82,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
   async countByGroup(
     filter: EnvironmentGroupCountFilter
   ): Promise<EnvironmentGroupCount[]> {
-    const match: FilterQuery<EnvironmentDocument> = {}
-    if (filter.tenantId) match.tenantId = filter.tenantId
-    if (filter.ownerId) match.ownerId = filter.ownerId
+    const match = this.buildScopeMatch(filter)
     const rows = await this.envModel.aggregate<{ _id: string | null; count: number }>([
       { $match: match },
       {
@@ -101,9 +101,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
   async listDistinctHomepages(
     filter: EnvironmentHomepageOptionsFilter
   ): Promise<string[]> {
-    const match: FilterQuery<EnvironmentDocument> = {}
-    if (filter.tenantId) match.tenantId = filter.tenantId
-    if (filter.ownerId) match.ownerId = filter.ownerId
+    const match = this.buildScopeMatch(filter)
     const rows = await this.envModel.aggregate<{ _id: string | null }>([
       { $match: match },
       {
@@ -146,6 +144,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
       tenantId: record.tenantId,
       name: record.name,
       group: record.group,
+      memberIds: normalizeMemberIds(record.memberIds),
       payload: record.payload
     })
     return this.mapDoc(doc)
@@ -161,6 +160,9 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
         ...(patch.ownerId !== undefined ? { ownerId: patch.ownerId } : {}),
         ...(patch.name !== undefined ? { name: patch.name } : {}),
         ...(patch.group !== undefined ? { group: patch.group } : {}),
+        ...(patch.memberIds !== undefined
+          ? { memberIds: normalizeMemberIds(patch.memberIds) }
+          : {}),
         ...(patch.payload !== undefined ? { payload: patch.payload } : {})
       },
       { new: true }
@@ -173,11 +175,30 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     return result.deletedCount > 0
   }
 
+  private buildScopeMatch(
+    filter: EnvironmentGroupCountFilter | EnvironmentHomepageOptionsFilter
+  ): FilterQuery<EnvironmentDocument> {
+    const match: FilterQuery<EnvironmentDocument> = {}
+    if (filter.tenantId) match.tenantId = filter.tenantId
+    if (filter.accessibleBy) {
+      match.$or = [{ ownerId: filter.accessibleBy }, { memberIds: filter.accessibleBy }]
+    } else if (filter.ownerId) {
+      match.ownerId = filter.ownerId
+    }
+    return match
+  }
+
   private buildQuery(filter: EnvironmentListFilter): FilterQuery<EnvironmentDocument> {
     const query: FilterQuery<EnvironmentDocument> = {}
     if (filter.tenantId) query.tenantId = filter.tenantId
-    if (filter.ownerId) query.ownerId = filter.ownerId
     const and: FilterQuery<EnvironmentDocument>[] = []
+    if (filter.accessibleBy) {
+      and.push({
+        $or: [{ ownerId: filter.accessibleBy }, { memberIds: filter.accessibleBy }]
+      })
+    } else if (filter.ownerId) {
+      query.ownerId = filter.ownerId
+    }
     if (filter.group) {
       if (isDefaultGroupFilter(filter.group)) {
         and.push({
@@ -224,6 +245,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
       tenantId: doc.tenantId,
       name: doc.name,
       group: doc.group,
+      memberIds: normalizeMemberIds(doc.memberIds),
       payload: doc.payload || {},
       createdAt: createdAt?.toISOString() || new Date().toISOString(),
       updatedAt: updatedAt?.toISOString() || new Date().toISOString()

@@ -26,6 +26,7 @@ export interface JsonEnvironmentRow {
   tenantId: string
   name: string
   group: string
+  memberIds?: string[]
   payload: Record<string, unknown>
   createdAt: string
   updatedAt: string

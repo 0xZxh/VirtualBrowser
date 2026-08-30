@@ -78,6 +78,13 @@ export class EnvironmentsController {
     return { code: 0, data }
   }
 
+  /** Same-tenant users for member multi-select — must stay before :envId */
+  @Get('member-options')
+  async memberOptions(@Req() req: { user: UserRecord }) {
+    const data = await this.environmentsService.listMemberOptions(req.user)
+    return { code: 0, data }
+  }
+
   @Get(':envId')
   async getOne(@Param('envId') envId: string, @Req() req: { user: UserRecord }) {
     const data = await this.environmentsService.getOne(req.user, envId)
@@ -138,6 +145,22 @@ export class EnvironmentsController {
     @Body() body: BrowserEnvironmentItem
   ) {
     const data = await this.environmentsService.update(req.user, envId, body || {})
+    return { code: 0, data }
+  }
+
+  @Put(':envId/members')
+  @UseGuards(RolesGuard)
+  @Roles('admin', 'operator')
+  async updateMembers(
+    @Param('envId') envId: string,
+    @Req() req: { user: UserRecord },
+    @Body() body: { memberIds?: string[] }
+  ) {
+    const data = await this.environmentsService.updateMembers(
+      req.user,
+      envId,
+      body?.memberIds
+    )
     return { code: 0, data }
   }
 

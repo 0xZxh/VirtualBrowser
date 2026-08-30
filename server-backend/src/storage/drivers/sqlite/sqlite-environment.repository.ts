@@ -1,5 +1,8 @@
 import { Injectable } from '@nestjs/common'
-import { EnvironmentRecord } from '../../../environments/environment.types'
+import {
+  EnvironmentRecord,
+  normalizeMemberIds
+} from '../../../environments/environment.types'
 import {
   EnvironmentGroupCount,
   EnvironmentGroupCountFilter,
@@ -20,6 +23,7 @@ interface EnvironmentRow {
   tenant_id: string
   name: string
   group_name: string
+  member_ids?: string | null
   payload: string
   created_at: string
   updated_at: string
@@ -93,22 +97,12 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
   async countByGroup(
     filter: EnvironmentGroupCountFilter
   ): Promise<EnvironmentGroupCount[]> {
-    const parts: string[] = []
-    const params: unknown[] = []
-    if (filter.tenantId) {
-      parts.push('tenant_id = ?')
-      params.push(filter.tenantId)
-    }
-    if (filter.ownerId) {
-      parts.push('owner_id = ?')
-      params.push(filter.ownerId)
-    }
-    const where = parts.length ? `WHERE ${parts.join(' AND ')}` : ''
+    const { sql, params } = this.buildScopeWhere(filter)
     const rows = this.sqlite
       .getDb()
       .prepare(
         `SELECT IFNULL(group_name, '') AS g, COUNT(*) AS c
-         FROM environments ${where}
+         FROM environments ${sql}
          GROUP BY IFNULL(group_name, '')`
       )
       .all(...params) as Array<{ g: string; c: number }>
@@ -121,24 +115,14 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
   async listDistinctHomepages(
     filter: EnvironmentHomepageOptionsFilter
   ): Promise<string[]> {
-    const parts: string[] = []
-    const params: unknown[] = []
-    if (filter.tenantId) {
-      parts.push('tenant_id = ?')
-      params.push(filter.tenantId)
-    }
-    if (filter.ownerId) {
-      parts.push('owner_id = ?')
-      params.push(filter.ownerId)
-    }
-    const where = parts.length ? `WHERE ${parts.join(' AND ')}` : ''
+    const { sql, params } = this.buildScopeWhere(filter)
     const rows = this.sqlite
       .getDb()
       .prepare(
         `SELECT DISTINCT TRIM(json_extract(payload, '$.homepage.value')) AS homepage
          FROM environments
-         ${where}
-         ${where ? 'AND' : 'WHERE'}
+         ${sql}
+         ${sql ? 'AND' : 'WHERE'}
            json_extract(payload, '$.homepage.value') IS NOT NULL
            AND TRIM(json_extract(payload, '$.homepage.value')) != ''`
       )
@@ -164,8 +148,8 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       .getDb()
       .prepare(
         `INSERT INTO environments
-         (env_id, owner_id, tenant_id, name, group_name, payload, created_at, updated_at)
-         VALUES (@envId, @ownerId, @tenantId, @name, @group, @payload, @createdAt, @updatedAt)`
+         (env_id, owner_id, tenant_id, name, group_name, member_ids, payload, created_at, updated_at)
+         VALUES (@envId, @ownerId, @tenantId, @name, @group, @memberIds, @payload, @createdAt, @updatedAt)`
       )
       .run({
         envId: record.envId,
@@ -173,6 +157,7 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
         tenantId: record.tenantId,
         name: record.name,
         group: record.group,
+        memberIds: JSON.stringify(normalizeMemberIds(record.memberIds)),
         payload: JSON.stringify(record.payload || {}),
         createdAt: record.createdAt,
         updatedAt: record.updatedAt
@@ -189,6 +174,10 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       ...patch,
       envId: current.envId,
       tenantId: patch.tenantId ?? current.tenantId,
+      memberIds:
+        patch.memberIds !== undefined
+          ? normalizeMemberIds(patch.memberIds)
+          : normalizeMemberIds(current.memberIds),
       updatedAt: new Date().toISOString()
     }
 
@@ -196,7 +185,8 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       .getDb()
       .prepare(
         `UPDATE environments
-         SET owner_id = @ownerId, name = @name, group_name = @group, payload = @payload, updated_at = @updatedAt
+         SET owner_id = @ownerId, name = @name, group_name = @group, member_ids = @memberIds,
+             payload = @payload, updated_at = @updatedAt
          WHERE tenant_id = @tenantId AND env_id = @envId`
       )
       .run({
@@ -205,6 +195,7 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
         ownerId: next.ownerId,
         name: next.name,
         group: next.group,
+        memberIds: JSON.stringify(next.memberIds),
         payload: JSON.stringify(next.payload || {}),
         updatedAt: next.updatedAt
       })
@@ -217,6 +208,37 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
     return result.changes > 0
   }
 
+  private pushAccessibleBy(parts: string[], params: unknown[], userId: string) {
+    // member_ids is a JSON array string, e.g. ["u1","u2"]
+    parts.push(
+      `(owner_id = ? OR EXISTS (
+         SELECT 1 FROM json_each(IFNULL(NULLIF(member_ids, ''), '[]')) AS m WHERE m.value = ?
+       ))`
+    )
+    params.push(userId, userId)
+  }
+
+  private buildScopeWhere(
+    filter: EnvironmentGroupCountFilter | EnvironmentHomepageOptionsFilter
+  ): { sql: string; params: unknown[] } {
+    const parts: string[] = []
+    const params: unknown[] = []
+    if (filter.tenantId) {
+      parts.push('tenant_id = ?')
+      params.push(filter.tenantId)
+    }
+    if (filter.accessibleBy) {
+      this.pushAccessibleBy(parts, params, filter.accessibleBy)
+    } else if (filter.ownerId) {
+      parts.push('owner_id = ?')
+      params.push(filter.ownerId)
+    }
+    return {
+      sql: parts.length ? `WHERE ${parts.join(' AND ')}` : '',
+      params
+    }
+  }
+
   private buildWhere(filter: EnvironmentListFilter): { sql: string; params: unknown[] } {
     const parts: string[] = []
     const params: unknown[] = []
@@ -224,7 +246,9 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       parts.push('tenant_id = ?')
       params.push(filter.tenantId)
     }
-    if (filter.ownerId) {
+    if (filter.accessibleBy) {
+      this.pushAccessibleBy(parts, params, filter.accessibleBy)
+    } else if (filter.ownerId) {
       parts.push('owner_id = ?')
       params.push(filter.ownerId)
     }
@@ -263,12 +287,19 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
     } catch {
       payload = {}
     }
+    let memberIds: string[] = []
+    try {
+      memberIds = normalizeMemberIds(JSON.parse(row.member_ids || '[]'))
+    } catch {
+      memberIds = []
+    }
     return {
       envId: row.env_id,
       ownerId: row.owner_id,
       tenantId: row.tenant_id,
       name: row.name,
       group: row.group_name,
+      memberIds,
       payload,
       createdAt: row.created_at,
       updatedAt: row.updated_at

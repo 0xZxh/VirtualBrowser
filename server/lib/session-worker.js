@@ -8,7 +8,10 @@ const { getBrowserListFile, getWorkersRoot } = require('../../config/vb-paths')
 const { normalizeCookieEntry } = require('./cookie-normalize')
 const cdpNavigate = require('./cdp-navigate')
 const jddjScraper = require('./jddj-scraper')
+const jddjRuzhuScraper = require('./jddj-ruzhu-scraper')
 const jddjSelectors = require('./jddj-selectors')
+const { resolveJddjEntryUrl, isStoreJddjEntryUrl } = require('./jddj-entry-url')
+const ruzhuSelectors = require('./jddj-ruzhu-selectors')
 const { parseShopIdFromCookies } = require('./jddj-shop-id')
 const profileSync = require('./profile-sync')
 const cloudSync = require('./cloud-sync')
@@ -339,7 +342,21 @@ async function runSessionJob(runtime, envId, req, options = {}) {
   const pullTimeoutMs =
     options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : DEFAULT_PULL_TIMEOUT_MS
   const scrape = !!options.scrape
-  const entryUrl = String(options.entryUrl || jddjSelectors.DEFAULT_ENTRY_URL).trim()
+  let entryUrl = options.entryUrl != null ? String(options.entryUrl).trim() : ''
+  if (!entryUrl) {
+    try {
+      const item = runtime.refreshWorkerVirtualDat(id)
+      entryUrl = resolveJddjEntryUrl(item)
+    } catch (err) {
+      warnNative('jddj.entryUrl.resolve', {
+        runId,
+        envId: id,
+        error: (err && err.message) || String(err),
+        fallback: jddjSelectors.DEFAULT_ENTRY_URL
+      })
+      entryUrl = jddjSelectors.DEFAULT_ENTRY_URL
+    }
+  }
   const token = getCloudToken(req)
   const startedAt = Date.now()
   const runId = `jddj-${id}-${startedAt}`
@@ -501,6 +518,70 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       } else {
         warnNative('[jddj] shopId missing after scrape+cookie', jddjMeta)
       }
+      // 5b) store 启动页且登录+抓取成功 → 访问 ruzhu 获取子账号
+      let ranRuzhu = false
+      let ruzhuSucceeded = false
+      if (
+        isStoreJddjEntryUrl(entryUrl) &&
+        cookiesResult.loggedIn &&
+        jddj &&
+        jddj.ok
+      ) {
+        ranRuzhu = true
+        try {
+          const ruzhu = await jddjRuzhuScraper.scrapeJddjRuzhu(port, {
+            entryUrl: ruzhuSelectors.DEFAULT_RUZHU_URL,
+            collectMs: options.ruzhuCollectMs,
+            logContext: { runId, envId: id }
+          })
+          if (ruzhu && typeof ruzhu === 'object') {
+            // 失败时勿写入 lastRefreshAt（含 null）：后端浅合并会覆盖已持久化的成功时间
+            jddj = {
+              ...jddj,
+              subAccounts: ruzhu.ruzhuOk
+                ? ruzhu.subAccounts || []
+                : jddj.subAccounts || [],
+              subAccountCount: ruzhu.ruzhuOk
+                ? ruzhu.subAccountCount != null
+                  ? ruzhu.subAccountCount
+                  : (ruzhu.subAccounts && ruzhu.subAccounts.length) || 0
+                : jddj.subAccountCount != null
+                  ? jddj.subAccountCount
+                  : (jddj.subAccounts && jddj.subAccounts.length) || 0,
+              ruzhuOk: !!ruzhu.ruzhuOk,
+              ruzhuError: ruzhu.ruzhuError || null,
+              ruzhuFetchedAt: ruzhu.ruzhuFetchedAt || null
+            }
+            if (ruzhu.ruzhuOk) {
+              ruzhuSucceeded = true
+              jddj.lastRefreshAt = ruzhu.lastRefreshAt || jddj.fetchedAt
+            }
+          }
+        } catch (err) {
+          warnNative('jddj.ruzhu.scrape', {
+            runId,
+            envId: id,
+            error: (err && err.message) || String(err)
+          })
+          if (jddj && typeof jddj === 'object') {
+            jddj = {
+              ...jddj,
+              ruzhuOk: false,
+              ruzhuError: (err && err.message) || String(err)
+            }
+          }
+        }
+      }
+
+      // 最近刷新时间：store 成功且（未跑 ruzhu / ruzhu 成功）时更新；失败不覆盖
+      if (jddj && jddj.ok) {
+        if (!ranRuzhu) {
+          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
+        } else if (ruzhuSucceeded && !jddj.lastRefreshAt) {
+          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
+        }
+      }
+
       try {
         await persistSiteSnapshot(id, jddj, token)
         logNative('jddj.api.site-snapshot', {
@@ -508,7 +589,9 @@ async function runSessionJob(runtime, envId, req, options = {}) {
           envId: id,
           ok: !!token,
           skipped: !token,
-          reason: token ? null : 'no-token'
+          reason: token ? null : 'no-token',
+          subAccountCount: (jddj && jddj.subAccountCount) || 0,
+          lastRefreshAt: (jddj && jddj.lastRefreshAt) || null
         })
       } catch (err) {
         warnNative('jddj.api.site-snapshot', {

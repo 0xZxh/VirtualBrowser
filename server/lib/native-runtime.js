@@ -1010,7 +1010,7 @@ async function launchBrowser(envId, req, options = {}) {
   // 普通启动默认开启短超时 pull，避免多机 profile 过旧；超时不阻断启动。
   if (!options.skipCloudPull) {
     const pullTimeoutMs =
-      options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : 20000
+      options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : 8000
     console.log(
       '[native-runtime] launchBrowser: pullProfileIfNeeded envId=',
       id,
@@ -1526,8 +1526,16 @@ async function handleNativeCall(name, params = [], req) {
       writeGlobalDataFile(params[0] || '{}')
       return { ok: true }
     }
+    case 'purgeBrowserProfiles':
+      return purgeBrowserProfiles(params[0] || [], params[1] || {})
     case 'deleteBrowser': {
       const id = String(params[0])
+      const fast = params[1] && params[1].fast === true
+      if (fast) {
+        const workerDir = path.join(workersRoot, id)
+        removeDirSafe(workerDir)
+        return { ok: true, fast: true }
+      }
       await stopBrowser(id, req)
       return { ok: true }
     }
@@ -1664,6 +1672,56 @@ async function handleNativeCall(name, params = [], req) {
   }
 }
 
+function removeDirSafe(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2 })
+    return true
+  } catch (err) {
+    warnNative('purgeBrowserProfiles.rm', {
+      dir,
+      error: (err && err.message) || String(err)
+    })
+    return false
+  }
+}
+
+/**
+ * 后台并发删除 Workers/{id} 目录（快速批量删除用，无 pack/upload）。
+ * @param {Array<string|number>} ids
+ * @param {{ concurrency?: number }} [options]
+ */
+async function purgeBrowserProfiles(ids, options = {}) {
+  const idList = (Array.isArray(ids) ? ids : []).map(id => String(id)).filter(Boolean)
+  if (!idList.length) return { purged: [], failed: [] }
+  const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 3))
+  const purged = []
+  const failed = []
+  let idx = 0
+
+  async function worker() {
+    while (idx < idList.length) {
+      const i = idx++
+      const id = idList[i]
+      const workerDir = path.join(workersRoot, id)
+      if (!fs.existsSync(workerDir)) {
+        purged.push(id)
+        continue
+      }
+      const ok = removeDirSafe(workerDir)
+      if (ok) purged.push(id)
+      else failed.push({ id, message: '删除 Workers 目录失败' })
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, idList.length) }, worker))
+  logNative('purgeBrowserProfiles', {
+    total: idList.length,
+    purged: purged.length,
+    failed: failed.length
+  })
+  return { purged, failed }
+}
+
 module.exports = {
   innerExe,
   pathsConfig,
@@ -1680,7 +1738,10 @@ module.exports = {
   getEnvDebugInfo,
   setBrowserExitListener,
   refreshWorkerVirtualDat,
+  purgeBrowserProfiles,
   resolveLaunchStartupUrl,
+  resolveJddjEntryUrl: require('./jddj-entry-url').resolveJddjEntryUrl,
+  isStoreJddjEntryUrl: require('./jddj-entry-url').isStoreJddjEntryUrl,
   pullProfileIfNeeded,
   uploadPackedSnapshot,
   getCloudToken
