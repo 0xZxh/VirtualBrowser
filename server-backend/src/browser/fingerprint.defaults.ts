@@ -152,14 +152,13 @@ export function hasFormCookies(cookie: unknown): boolean {
 }
 
 /**
- * 仅新建：已设 Cookie 且未显式设置刷新开关时，默认打开自动刷新。
+ * 仅新建：未显式设置刷新开关时，默认打开自动刷新（有无 Cookie 均默认开）。
  * 显式 false/true 不覆盖。
  */
 export function applyCreateAutoRefreshDefaults<T extends Record<string, unknown>>(
   item: T
 ): T {
   if (!item || typeof item !== 'object') return item
-  if (!hasFormCookies(item.cookie)) return item
   const hasAuto = item.autoJddj != null
   const hasRefresh = item.jddjAutoRefresh != null
   if (!hasAuto && !hasRefresh) {

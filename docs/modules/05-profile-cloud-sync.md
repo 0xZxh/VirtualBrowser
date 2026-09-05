@@ -2,7 +2,7 @@
 
 > **状态：** 🟢 主路径已落地  
 > **交付基线：** [DELIVERY_STANDARD.md](../DELIVERY_STANDARD.md)  
-> **最后更新：** 2026-08-02
+> **最后更新：** 2026-09-05
 
 ## 1. 目标与边界
 
@@ -11,14 +11,15 @@
 - 指纹环境 **运行时** Cookie、LocalStorage、IndexedDB 等的打包与解包
 - 本地快照 zip 与云端快照 API 的上传/下载（version 闸门）
 - `launchBrowser`：**启动前 auto-pull**（fail-soft）、关闭/会话后 pack + upload（需登录到家 `user` cookie）
-- 跨机恢复同一环境的网站登录态
-- 自动刷新责任机（`jddjRefreshLeader`）与新建带 Cookie 默认开自动刷新
+- 跨机恢复同一环境的网站登录态（Cookie/Storage）
+- 自动刷新责任机（`jddjRefreshLeader`）；**新建环境默认打开自动刷新**（`autoJddj` / `jddjAutoRefresh`，有无 Cookie 均默认开，显式 false 不覆盖）
 
 **不负责：**
 
 - 指纹配置 JSON 本体同步（走 `environments` + `virtual.dat`，不经 zip）
 - 用户登录 UI（见 [02-auth-login](02-auth-login.md)）
 - 多租户快照隔离细节（见 [03.8](03-rbac-permissions.md#53)）
+- **浏览器密码管理器（`Login Data`）跨设备同步**：原厂弹窗引导的是 Chromium/Google（或 Virtual Browser）账号密码同步，与本模块 zip 云同步无关；白名单不含 `Login Data` / `Web Data`（Windows DPAPI 跨机不可直接解密）。跨机「账号密码重填」见独立模块 [06-password-vault](06-password-vault.md)（服务端加密 Vault + 启动 CDP 填表；**仍不进** profile zip）。
 
 **与表单 cookie 区分：** `form.cookie.jsonStr` 是指纹**注入用配置**，≠ Chromium 运行时 `Network/Cookies` 数据库。
 
@@ -31,6 +32,7 @@
 | **指纹配置** | UA/WebGL/代理/主页等 | `browser-list.json`、`Workers/{id}/virtual.dat` | Mongo `environments.payload` | 内核按 `--worker-id` 读 `virtual.dat` |
 | **登录会话** | Cookies / Storage 等 | `Workers/{id}/` | `profiles/.../snapshot.zip` + `meta.version` | 启动 pull / 关闭 upload |
 | **业务快照** | 店名、店 ID、营业状态 | 列表 `siteSnapshot` | Mongo `payload.siteSnapshot.jddj` | 列表展示；与 zip 无关 |
+| **密码 Vault** | origin + 账号密码 | 不落 Workers 明文库同步 | `DATA_DIR/password-vaults/...`（MK 加密） | 无会话时 CDP 填表；见 [06](06-password-vault.md) |
 
 另有 **Cookie JSON 镜像**：CDP 读出后写 list/`virtual.dat`；存在非空 `name===user` 才 `PUT` 环境 cookie。与 zip **两条通道**。
 

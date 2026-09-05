@@ -102,9 +102,10 @@ export default {
     cloudSyncRefresh: 'Refresh',
     cloudSyncVersion: 'Local v{local} / Cloud v{cloud}',
     cloudSyncHint:
-      'Syncs site data (cookies/storage), not fingerprint form; fingerprints stay with account envs in the cloud DB',
+      'Syncs site data (cookies/storage), not fingerprint form, and not browser saved passwords. Fingerprints stay with account envs in the cloud DB. Cross-device passwords use the kernel account sync (OEM bubble), not this button.',
     cloudSyncRunningBlock: 'Close this environment before syncing',
-    cloudSyncSuccess: 'Sync completed (cookies/storage; fingerprint form not included)',
+    cloudSyncSuccess:
+      'Sync completed (cookies/storage; fingerprint form and saved passwords not included)',
     cloudSyncTimeout:
       'Sync timed out — snapshot may be too large; retry or clear local Cache first',
     jddjColumn: 'Store info',
@@ -145,7 +146,7 @@ export default {
     jddjDuplicateShopId: 'Duplicate',
     lastRefresh: 'Last refresh',
     cloudSyncNotJddjHint:
-      'Cloud sync only compares profile versions; it does not mean JDDJ login status.',
+      'Cloud sync only compares profile versions; it does not mean JDDJ login status, and it does not include password-manager credentials.',
     jddjScheduleHint:
       'Auto refresh runs about every 30 minutes. Keep this page open and enable refresh leader. Stale last refresh may indicate expired cookies.',
     batchDeleteFast: 'Fast delete (skip snapshot sync)',
@@ -192,6 +193,21 @@ export default {
       copy: 'Copy',
       close: 'Close',
       copied: 'Copied'
+    },
+    passwordVault: {
+      label: 'Site account',
+      username: 'Username',
+      password: 'Password',
+      usernamePlaceholder: 'Optional login username (cross-device autofill)',
+      passwordPlaceholder: 'Optional password (cloud Vault only; not in fingerprint)',
+      hint: 'Not stored in fingerprint config. After cloud login, saved to password vault for autofill on other machines.',
+      exportLocal: 'Export from this PC',
+      exportOk: 'Exported from local Login Data',
+      exportEmpty: 'No saved password matching homepage on this PC',
+      exportFail: 'Local export failed',
+      saveOk: 'Site account synced to Vault',
+      saveFail: 'Vault sync failed (environment still saved)',
+      loadFail: 'Failed to load Vault'
     },
     homepage: 'HomePage',
     homepage_tips: 'Please enter homepage URL',

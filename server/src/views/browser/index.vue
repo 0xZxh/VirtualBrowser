@@ -122,31 +122,45 @@
       :height="tableHeight"
       :row-key="getRowKey"
       :default-sort="{ prop: 'id', order: 'ascending' }"
+      border
       fit
       class="browser-table"
       @selection-change="handleSelectionChange"
       @select="handleSelect"
       @select-all="handleSelectAll"
       @sort-change="handleListSortChange"
+      @header-dragend="onBrowserColumnDragEnd"
     >
       <el-table-column type="selection" width="60" align="center" reserve-selection />
       <el-table-column
         :label="$t('browser.id')"
         prop="id"
+        column-key="id"
         sortable="custom"
         align="center"
-        width="80"
+        :width="columnWidths.id || 80"
+        resizable
       >
         <template slot-scope="{ row }">
           <span>{{ row.id }}</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('browser.name')" min-width="80px">
+      <el-table-column
+        :label="$t('browser.name')"
+        column-key="name"
+        :min-width="columnWidths.name || 80"
+        resizable
+      >
         <template slot-scope="{ row }">
           <span>{{ row.name }}</span>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('group.group')" min-width="50px">
+      <el-table-column
+        :label="$t('group.group')"
+        column-key="group"
+        :min-width="columnWidths.group || 50"
+        resizable
+      >
         <template slot-scope="{ row }">
           <el-tooltip class="item" effect="dark" content="点击编辑分组" placement="top">
             <el-button
@@ -159,7 +173,13 @@
           </el-tooltip>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('browser.jddjSubAccountColumn')" min-width="160px" align="center">
+      <el-table-column
+        :label="$t('browser.jddjSubAccountColumn')"
+        column-key="subAccount"
+        :min-width="columnWidths.subAccount || 160"
+        align="center"
+        resizable
+      >
         <template slot-scope="{ row }">
           <div
             class="jddj-subaccount-cell"
@@ -178,16 +198,25 @@
           </div>
         </template>
       </el-table-column>
-      <el-table-column v-if="isAdmin" :label="$t('browser.owner')" min-width="90px" align="center">
+      <el-table-column
+        v-if="isAdmin"
+        :label="$t('browser.owner')"
+        column-key="owner"
+        :min-width="columnWidths.owner || 90"
+        align="center"
+        resizable
+      >
         <template slot-scope="{ row }">
           <span>{{ ownerDisplayName(row.ownerId) }}</span>
         </template>
       </el-table-column>
       <el-table-column
         :label="$t('browser.shopId')"
-        width="120px"
+        column-key="shopId"
+        :width="columnWidths.shopId || 120"
         align="center"
         show-overflow-tooltip
+        resizable
       >
         <template slot-scope="{ row }">
           <span>{{ jddjShopId(row) || '—' }}</span>
@@ -201,13 +230,25 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column :label="$t('browser.lastRefresh')" width="130px" align="center">
+      <el-table-column
+        :label="$t('browser.lastRefresh')"
+        column-key="lastRefresh"
+        :width="columnWidths.lastRefresh || 130"
+        align="center"
+        resizable
+      >
         <template slot-scope="{ row }">
           <span>{{ jddjLastRefreshAt(row) || '—' }}</span>
         </template>
       </el-table-column>
 
-      <el-table-column :label="$t('browser.cloudSync')" width="145" align="center">
+      <el-table-column
+        :label="$t('browser.cloudSync')"
+        column-key="cloudSync"
+        :width="columnWidths.cloudSync || 145"
+        align="center"
+        resizable
+      >
         <template slot-scope="{ row }">
           <div v-if="row.syncLoading" v-loading="true" class="sync-loading" />
           <div v-else class="sync-cell">
@@ -251,7 +292,13 @@
         </template>
       </el-table-column>
 
-      <el-table-column :label="$t('browser.jddjColumn')" width="280" align="center">
+      <el-table-column
+        :label="$t('browser.jddjColumn')"
+        column-key="jddj"
+        :width="columnWidths.jddj || 280"
+        align="center"
+        resizable
+      >
         <template slot-scope="{ row }">
           <div class="jddj-cell" :class="{ 'is-loading': row.jddjLoading }">
             <div class="jddj-cell-body">
@@ -540,6 +587,35 @@
                       :placeholder="$t('browser.homepage_tips')"
                       style="width: 424px; margin-left: 10px"
                     />
+                  </el-form-item>
+                  <el-form-item :label="$t('browser.passwordVault.label')">
+                    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+                      <el-input
+                        v-model="form.passwordVault.username"
+                        :placeholder="$t('browser.passwordVault.usernamePlaceholder')"
+                        style="width: 200px"
+                        clearable
+                      />
+                      <el-input
+                        v-model="form.passwordVault.password"
+                        type="password"
+                        show-password
+                        :placeholder="$t('browser.passwordVault.passwordPlaceholder')"
+                        style="width: 200px"
+                        clearable
+                      />
+                      <el-button
+                        v-if="dialogStatus === 'update' && form.id"
+                        size="small"
+                        :loading="passwordVaultExportLoading"
+                        @click="exportLocalPasswordsToForm"
+                      >
+                        {{ $t('browser.passwordVault.exportLocal') }}
+                      </el-button>
+                    </div>
+                    <div style="margin-top: 4px; color: #909399; font-size: 12px; line-height: 1.4">
+                      {{ $t('browser.passwordVault.hint') }}
+                    </div>
                   </el-form-item>
                 </div>
               </el-timeline-item>
@@ -1129,10 +1205,18 @@ import {
   syncProfileToCloud,
   syncProfileFromCloud,
   runJddjFetch,
-  ensureEnvInBridge
+  ensureEnvInBridge,
+  exportLocalPasswords
 } from '@/api/native'
-import { fetchEnvironments, fetchMemberOptions, updateEnvironmentMembers } from '@/api/environment'
+import {
+  fetchEnvironments,
+  fetchMemberOptions,
+  updateEnvironmentMembers,
+  getPasswordVault,
+  patchPasswordVault
+} from '@/api/environment'
 import { fetchUserList } from '@/api/system-user'
+import { getToken } from '@/utils/auth'
 import { parseShopIdFromCookies, mergeShopIdIntoSnapshot } from '@lib/jddj-shop-id'
 import { readExcelCookieRows, buildCookieExcelTemplateBuffer } from '@lib/excel-cookie-import'
 import { saveAs } from 'file-saver'
@@ -1307,7 +1391,8 @@ export default {
         skippedBatch: 0
       },
       jddjScheduleNextAt: null,
-      _jddjScheduleIntervalMs: 30 * 60 * 1000,
+      jddjScheduleIntervalMs: 30 * 60 * 1000,
+      columnWidths: {},
       listQuery: {
         page: 1,
         limit: 20,
@@ -1319,6 +1404,7 @@ export default {
       },
       dialogFormVisible: false,
       formSubmitLoading: false,
+      passwordVaultExportLoading: false,
       dialogVisible: false,
       dialogStatus: '',
       dialogCookieFormatVisible: false,
@@ -1335,6 +1421,7 @@ export default {
         proxy: {},
         cookie: {},
         homepage: {},
+        passwordVault: { username: '', password: '' },
         ua: {},
         'ua-full-version': {},
         'sec-ch-ua': {},
@@ -1597,6 +1684,7 @@ export default {
     }
   },
   async created() {
+    this.loadBrowserColumnWidths()
     await this.getList()
 
     this.$watch(
@@ -1715,6 +1803,28 @@ export default {
       const h = window.innerHeight - 260
       this.tableHeight = Math.max(280, h)
     },
+    loadBrowserColumnWidths() {
+      try {
+        const raw = localStorage.getItem('vb.browser.columnWidths')
+        const parsed = raw ? JSON.parse(raw) : {}
+        this.columnWidths =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+      } catch {
+        this.columnWidths = {}
+      }
+    },
+    onBrowserColumnDragEnd(newWidth, _oldWidth, column) {
+      const key = (column && (column.columnKey || column.property)) || (column && column.id) || ''
+      if (!key || key === 'selection') return
+      const w = Math.round(Number(newWidth) || 0)
+      if (w < 40) return
+      this.$set(this.columnWidths, key, w)
+      try {
+        localStorage.setItem('vb.browser.columnWidths', JSON.stringify(this.columnWidths))
+      } catch {
+        //
+      }
+    },
     isRowBusy(row) {
       if (!row) return false
       return !!(
@@ -1828,7 +1938,7 @@ export default {
       if (!last) return true
       const ms =
         Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) ||
-        this._jddjScheduleIntervalMs ||
+        this.jddjScheduleIntervalMs ||
         30 * 60 * 1000
       const staleMs = ms * 2
       const t = new Date(last).getTime()
@@ -2194,7 +2304,7 @@ export default {
         return
       }
       const ms = Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) || 30 * 60 * 1000
-      this._jddjScheduleIntervalMs = ms
+      this.jddjScheduleIntervalMs = ms
       this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
       this._jddjScheduleTimer = setInterval(() => {
         this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
@@ -2585,6 +2695,12 @@ export default {
           mode: 1,
           value: 'https://store.jddj.com/'
         },
+        passwordVault: {
+          username: '',
+          password: ''
+        },
+        autoJddj: true,
+        jddjAutoRefresh: true,
         ua: {
           mode: 1,
           value: genUserAgent(currentOs, chromeVer)
@@ -2732,7 +2848,9 @@ export default {
             this.attachShopIdFromCookies(this.form)
             const ok = await this.confirmIfDuplicateShopId(this.form)
             if (!ok) return
-            await addBrowser(this.form, this.$t('browser.browser'))
+            const created = await addBrowser(this.form, this.$t('browser.browser'))
+            const envId = created && (created.id != null ? created.id : this.form.id)
+            await this.syncPasswordVaultAfterSave(envId)
             await this.getList()
             this.dialogFormVisible = false
             this.$notify({
@@ -2987,6 +3105,14 @@ export default {
 
       this.preProcessData(item)
       this.attachShopIdFromCookies(item)
+      if (item.autoJddj == null && item.jddjAutoRefresh == null) {
+        item.autoJddj = true
+        item.jddjAutoRefresh = true
+      } else if (item.autoJddj == null) {
+        item.autoJddj = !!item.jddjAutoRefresh
+      } else if (item.jddjAutoRefresh == null) {
+        item.jddjAutoRefresh = !!item.autoJddj
+      }
       return item
     },
     attachShopIdFromCookies(item) {
@@ -3123,6 +3249,9 @@ export default {
         this.form = Object.assign(this.form, row) // copy obj
         currentOs = this.form.os || 'Win 11'
         this.form.crxIds = (row.crxIds || []).map(String)
+        if (!this.form.passwordVault || typeof this.form.passwordVault !== 'object') {
+          this.$set(this.form, 'passwordVault', { username: '', password: '' })
+        }
         // 编辑回填：落盘 cookie.value → 表单 cookie.jsonStr
         if (!this.form.cookie || typeof this.form.cookie !== 'object') {
           this.form.cookie = { mode: 0, value: '', jsonStr: '' }
@@ -3139,6 +3268,7 @@ export default {
         }
         this.form.timestamp = new Date(this.form.timestamp)
         this.$refs['dataForm'].clearValidate()
+        this.loadPasswordVaultForEdit(row.id)
       })
     },
     onUpdateData() {
@@ -3151,6 +3281,7 @@ export default {
             tempData.timestamp = +new Date(tempData.timestamp)
             this.preProcessData(tempData)
             await updateBrowser(tempData)
+            await this.syncPasswordVaultAfterSave(tempData.id)
             await this.getList()
             this.dialogFormVisible = false
             this.$notify({
@@ -3174,6 +3305,91 @@ export default {
           this.showValidationError(result)
         }
       })
+    },
+    normalizeHomepageOrigin(homepage) {
+      const raw =
+        homepage && Number(homepage.mode) === 1 && homepage.value
+          ? String(homepage.value).trim()
+          : ''
+      if (!raw) return ''
+      try {
+        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
+        return u.origin
+      } catch {
+        return ''
+      }
+    },
+    async syncPasswordVaultAfterSave(envId) {
+      if (envId == null || envId === '') return
+      if (!getToken()) return
+      const pv = this.form.passwordVault || {}
+      const username = String(pv.username || '').trim()
+      const password = String(pv.password || '')
+      if (!username || !password) return
+      const origin = this.normalizeHomepageOrigin(this.form.homepage)
+      if (!origin) return
+      try {
+        await patchPasswordVault(String(envId), { origin, username, password })
+        this.$message.success(this.$t('browser.passwordVault.saveOk'))
+      } catch (err) {
+        console.warn('[passwordVault] sync failed', err && err.message ? err.message : err)
+        this.$message.warning(
+          this.$t('browser.passwordVault.saveFail') +
+            ': ' +
+            (err && err.message ? err.message : String(err))
+        )
+      }
+    },
+    async loadPasswordVaultForEdit(envId) {
+      if (envId == null || !getToken()) return
+      try {
+        const res = await getPasswordVault(String(envId))
+        const entries = (res && res.data && res.data.entries) || []
+        if (!Array.isArray(entries) || !entries.length) return
+        const origin = this.normalizeHomepageOrigin(this.form.homepage)
+        const match =
+          (origin && entries.find(e => e && e.origin === origin)) ||
+          entries.find(e => e && e.username) ||
+          null
+        if (!match) return
+        this.$set(this.form, 'passwordVault', {
+          username: String(match.username || ''),
+          password: String(match.password || '')
+        })
+      } catch (err) {
+        console.warn('[passwordVault] load failed', err && err.message ? err.message : err)
+      }
+    },
+    async exportLocalPasswordsToForm() {
+      if (!this.form.id) return
+      this.passwordVaultExportLoading = true
+      try {
+        const homepage =
+          this.form.homepage && this.form.homepage.value ? String(this.form.homepage.value) : ''
+        const ret = await exportLocalPasswords(this.form.id, {
+          homepage,
+          upload: !!getToken()
+        })
+        const entries = (ret && ret.entries) || []
+        if (!entries.length) {
+          this.$message.info(this.$t('browser.passwordVault.exportEmpty'))
+          return
+        }
+        const first = entries[0]
+        this.$set(this.form, 'passwordVault', {
+          username: String(first.username || ''),
+          password: String(first.password || '')
+        })
+        this.$message.success(this.$t('browser.passwordVault.exportOk'))
+      } catch (err) {
+        this.$message.error(
+          this.$t('browser.passwordVault.exportFail') +
+            ': ' +
+            (err && err.message ? err.message : String(err))
+        )
+      } finally {
+        this.passwordVaultExportLoading = false
+      }
     },
     handleDelete(row, index) {
       this.$confirm(this.$t('browser.delete_confirm').replace('${name}', row.name))

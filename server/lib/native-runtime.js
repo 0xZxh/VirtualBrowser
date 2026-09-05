@@ -11,6 +11,8 @@ const cdpNavigate = require('./cdp-navigate')
 const { normalizeCookieEntry } = require('./cookie-normalize')
 const sessionWorker = require('./session-worker')
 const { logNative, warnNative, errorNative } = require('./file-logger')
+const passwordVaultInject = require('./password-vault-inject')
+const chromeLoginDataExport = require('./chrome-login-data-export')
 
 const repoRoot = path.join(__dirname, '../..')
 const pathsConfig = JSON.parse(
@@ -1193,6 +1195,29 @@ async function launchBrowser(envId, req, options = {}) {
         })
       }
 
+      // 跨机密码 Vault 填表：本地已登录则跳过；503/网络 fail-soft
+      try {
+        if (sessionWorker.isLocalProfileLoggedIn(id)) {
+          logNative('password-vault.inject skipped', {
+            envId: id,
+            reason: 'local-logged-in'
+          })
+        } else if (token) {
+          await passwordVaultInject.maybeInjectPasswordVault({
+            envId: id,
+            port: debuggingPort,
+            token,
+            homepage: item && item.homepage,
+            pageUrl: startupUrl
+          })
+        }
+      } catch (err) {
+        warnNative('password-vault.inject unexpected', {
+          envId: id,
+          error: err && err.message ? err.message : String(err)
+        })
+      }
+
       // 启动成功后回写最新 cookie（续期），失败不阻断
       try {
         await new Promise(r => setTimeout(r, 1500))
@@ -1496,6 +1521,94 @@ async function checkProxy(proxyUrl, timeoutMs = 8000) {
   return true
 }
 
+/**
+ * 从本机 Login Data 导出匹配主页的账号；可选自动 PATCH 到云端 Vault。
+ * 环境须已关闭（避免 SQLite 文件锁）。
+ */
+async function exportLocalPasswords(envId, req, options = {}) {
+  const id = String(envId)
+  if (running.has(id)) {
+    const proc = running.get(id)
+    if (proc && proc.exitCode == null && !proc.killed) {
+      throw new Error('请先关闭该环境后再导出本机密码')
+    }
+  }
+  const workerDir = path.join(workersRoot, id)
+  if (!fs.existsSync(workerDir)) {
+    throw new Error(`Worker 目录不存在: ${id}`)
+  }
+
+  let homepage = options.homepage || ''
+  if (!homepage) {
+    try {
+      const list = readJson(listFile, { users: [] })
+      const item = (list.users || []).find(u => String(u.id) === id)
+      if (item && item.homepage && item.homepage.value) {
+        homepage = String(item.homepage.value)
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  const result = chromeLoginDataExport.exportLocalPasswordsFromWorker(workerDir, {
+    homepage
+  })
+  if (!result.ok) {
+    const err = new Error(result.error || '导出失败')
+    err.reason = result.reason
+    throw err
+  }
+
+  const token = getCloudToken(req)
+  const shouldUpload = options.upload !== false && !!token
+  let uploaded = 0
+  if (shouldUpload && result.entries.length) {
+    for (const entry of result.entries) {
+      try {
+        const url = `${cloudSync.getCloudApiBase()}/api/environments/${encodeURIComponent(id)}/password-vault`
+        const res = await fetch(url, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            origin: entry.origin,
+            username: entry.username,
+            password: entry.password
+          })
+        })
+        if (res.ok) {
+          uploaded += 1
+        } else if (res.status === 503) {
+          warnNative('login-data.vault-upload skipped', { envId: id, reason: 'not-configured' })
+          break
+        } else {
+          warnNative('login-data.vault-upload http', { envId: id, status: res.status })
+        }
+      } catch (err) {
+        warnNative('login-data.vault-upload failed', {
+          envId: id,
+          error: err && err.message ? err.message : String(err)
+        })
+      }
+    }
+  }
+
+  logNative('exportLocalPasswords', {
+    envId: id,
+    count: result.entries.length,
+    uploaded
+  })
+  return {
+    ok: true,
+    entries: result.entries,
+    uploaded,
+    homepage: homepage || null
+  }
+}
+
 async function handleNativeCall(name, params = [], req) {
   switch (name) {
     case 'getBrowserList': {
@@ -1666,6 +1779,11 @@ async function handleNativeCall(name, params = [], req) {
       return cloudSync.getCloudApiBase()
     case 'getDefaultIpGeoApiLink':
       return cloudSync.getDefaultIpGeoApiLink()
+    case 'exportLocalPasswords': {
+      const id = String(params[0])
+      const options = params[1] && typeof params[1] === 'object' ? params[1] : {}
+      return exportLocalPasswords(id, req, options)
+    }
     default:
       console.warn('[native-runtime] unhandled:', name, params)
       return null

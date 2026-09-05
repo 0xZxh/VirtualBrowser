@@ -101,7 +101,8 @@ export default {
     cloudSyncPull: '从云端拉取',
     cloudSyncRefresh: '刷新状态',
     cloudSyncVersion: '本地 v{local} / 云端 v{cloud}',
-    cloudSyncHint: '同步站点数据（Cookie/存储），不含指纹表单；指纹随账号环境保存在云端库',
+    cloudSyncHint:
+      '同步站点数据（Cookie/存储），不含指纹表单，也不含浏览器「已保存密码」；指纹随账号环境保存在云端库。跨设备密码需内核内登录账号体系（原厂弹窗），与本按钮无关。',
     cloudSyncRunningBlock: '请先关闭该环境再同步',
     cloudSyncSuccess: '同步成功（Cookie/存储；不含指纹表单）',
     cloudSyncTimeout: '同步超时，可能因快照过大，请重试或清理本机 Cache 后重试',
@@ -142,7 +143,8 @@ export default {
     jddjSubAccountStatus: '状态',
     jddjDuplicateShopId: '重复',
     lastRefresh: '最近刷新',
-    cloudSyncNotJddjHint: '云同步仅表示本机与云端 profile 版本，不能说明到家是否掉线。',
+    cloudSyncNotJddjHint:
+      '云同步仅表示本机与云端 profile 版本，不能说明到家是否掉线；也不含密码管理器中的账号密码。',
     jddjScheduleHint:
       '自动刷新约每 30 分钟执行一次；需保持管理端打开且开启「本机负责自动刷新」。Cookie 过期后最近刷新时间会停止更新。',
     batchDeleteFast: '快速删除（不同步快照）',
@@ -187,6 +189,21 @@ export default {
       copy: '复制',
       close: '关闭',
       copied: '已复制'
+    },
+    passwordVault: {
+      label: '站点账号',
+      username: '用户名',
+      password: '密码',
+      usernamePlaceholder: '可选：登录用户名（跨机填表）',
+      passwordPlaceholder: '可选：登录密码（存入云端 Vault，不进指纹）',
+      hint: '不写入指纹配置；登录云端后保存到密码保险库，供跨机启动自动填表',
+      exportLocal: '从本机导出',
+      exportOk: '已从本机 Login Data 导出',
+      exportEmpty: '本机未找到匹配主页的已存密码',
+      exportFail: '本机导出失败',
+      saveOk: '站点账号已同步到 Vault',
+      saveFail: 'Vault 同步失败（不影响环境保存）',
+      loadFail: 'Vault 读取失败'
     },
     homepage: '启动主页',
     homepage_tips: '请输入主页URL',

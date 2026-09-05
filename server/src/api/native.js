@@ -493,7 +493,9 @@ const BROWSER_UI_TRANSIENT_KEYS = [
   'syncLoading',
   'syncActionLoading',
   'debugLoading',
-  'syncStatus'
+  'syncStatus',
+  // 站点账号走独立 Vault API，勿写入指纹 payload / virtual.dat
+  'passwordVault'
 ]
 
 export function stripBrowserUiFields(item) {
@@ -511,7 +513,7 @@ export function scrubBrowserListUiFlags(rows) {
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue
     for (const key of BROWSER_UI_TRANSIENT_KEYS) {
-      if (key === 'syncStatus') {
+      if (key === 'syncStatus' || key === 'passwordVault') {
         if (Object.prototype.hasOwnProperty.call(row, key)) {
           delete row[key]
         }
@@ -913,6 +915,15 @@ export async function runJddjFetch(envId, options = {}) {
 
 export async function getSessionQueueStats() {
   return chromeSend('getSessionQueueStats')
+}
+
+/**
+ * 从本机 Workers/{envId}/Default/Login Data 导出匹配主页的账号密码（Windows DPAPI）。
+ * @param {string|number} envId
+ * @param {{ homepage?: string, upload?: boolean }} [options]
+ */
+export async function exportLocalPasswords(envId, options = {}) {
+  return chromeSendTimeout('exportLocalPasswords', 60000, envId, options)
 }
 
 /** 读取后端 siteSnapshot（含 jddj） */

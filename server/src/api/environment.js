@@ -122,3 +122,43 @@ export function updateEnvironmentSiteSnapshot(envId, data) {
     data: data || {}
   })
 }
+
+/** 跨机密码 Vault：读取环境条目（明文仅经 HTTPS/本机 API） */
+export function getPasswordVault(envId) {
+  return request({
+    url: `/api/environments/${envId}/password-vault`,
+    method: 'get'
+  })
+}
+
+/** 整表覆盖写入 */
+export function putPasswordVault(envId, entries) {
+  return request({
+    url: `/api/environments/${envId}/password-vault`,
+    method: 'put',
+    data: { entries: entries || [] }
+  })
+}
+
+/** 按 origin+username upsert 单条 */
+export function patchPasswordVault(envId, entry) {
+  return request({
+    url: `/api/environments/${envId}/password-vault`,
+    method: 'patch',
+    data: entry || {}
+  })
+}
+
+export function deletePasswordVault(envId) {
+  return request({
+    url: `/api/environments/${envId}/password-vault`,
+    method: 'delete'
+  })
+}
+
+export function getPasswordVaultStatus() {
+  return request({
+    url: '/api/environments/password-vault/status',
+    method: 'get'
+  })
+}

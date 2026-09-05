@@ -10,6 +10,7 @@ import { BrowserModule } from './browser/browser.module'
 import { ApiKeysModule } from './api-keys/api-keys.module'
 import { IpGeoModule } from './ip-geo/ip-geo.module'
 import { SystemModule } from './system/system.module'
+import { PasswordVaultModule } from './password-vault/password-vault.module'
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { SystemModule } from './system/system.module'
     AuthModule,
     ProfilesModule,
     EnvironmentsModule,
+    PasswordVaultModule,
     ApiKeysModule.forRoot(),
     BrowserModule,
     IpGeoModule,
