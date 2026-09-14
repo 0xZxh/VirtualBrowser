@@ -16,6 +16,9 @@ function emptyResult(partial = {}) {
     fetchedAt: new Date().toISOString(),
     ok: false,
     error: null,
+    sessionAlive: false,
+    accountName: null,
+    sessionProbe: null,
     ...partial
   }
 }
@@ -31,6 +34,9 @@ function logScrapeResult(result, extra = {}) {
     businessStatus: (result && result.businessStatus) || null,
     ok: !!(result && result.ok),
     error: (result && result.error) || null,
+    sessionAlive: result && result.sessionAlive === true,
+    accountName: (result && result.accountName) || null,
+    sessionProbe: (result && result.sessionProbe) || null,
     looksLogin: extra.looksLogin === true,
     href: extra.href || null,
     orderCount: result && Array.isArray(result.orders) ? result.orders.length : 0,
@@ -403,6 +409,90 @@ function buildDomEvalScript() {
   })()`
 }
 
+function buildAccountSettingEvalScript() {
+  const accountSels = JSON.stringify(selectors.DOM.accountName || [])
+  const loginHints = JSON.stringify(selectors.LOGIN_HINTS)
+  return `(function(){
+    function textOf(el){
+      return (el && (el.innerText||el.textContent||'')).replace(/\\s+/g,' ').trim();
+    }
+    function firstText(sels){
+      for(var i=0;i<sels.length;i++){
+        try{
+          var el=document.querySelector(sels[i]);
+          var t=textOf(el);
+          if(t && t!=='账号' && t.indexOf('********')<0) return t;
+        }catch(e){}
+      }
+      return null;
+    }
+    var bodyText=textOf(document.body).slice(0,4000);
+    var loginHints=${loginHints};
+    var looksLogin=false;
+    for(var h=0;h<loginHints.length;h++){
+      if(bodyText.indexOf(loginHints[h])>=0){ looksLogin=true; break; }
+    }
+    var accountName=firstText(${accountSels});
+    if(!accountName){
+      var nodes=document.querySelectorAll('label, .ant-form-item-label, .el-form-item__label, [class*="label"], span, div');
+      for(var i=0;i<nodes.length;i++){
+        var t=textOf(nodes[i]);
+        if(t==='账号' || t==='账号：' || t==='账号:'){
+          var row=nodes[i].closest('.ant-form-item, .el-form-item, [class*="form-item"], tr, li, div') || nodes[i].parentElement;
+          if(row){
+            var all=textOf(row).replace(/^账号[：:]?\\s*/,'').trim();
+            if(all && all!=='账号'){
+              accountName=all.split(/密码|绑定手机|修改密码|更换手机/)[0].trim();
+              if(accountName) break;
+            }
+            var next=nodes[i].nextElementSibling || (nodes[i].parentElement && nodes[i].parentElement.nextElementSibling);
+            if(next){
+              accountName=textOf(next);
+              if(accountName) break;
+            }
+          }
+        }
+      }
+    }
+    if(accountName && /^\\*+$/.test(accountName)) accountName=null;
+    if(accountName && /^(修改密码|更换手机号|密码|绑定手机号)$/.test(accountName)) accountName=null;
+    return {
+      accountName: accountName||null,
+      looksLogin: looksLogin,
+      href: location.href||'',
+      pageTitle: document.title||''
+    };
+  })()`
+}
+
+/**
+ * 首页无营业状态时，访问账号设置页读取「账号」确认会话是否在线。
+ */
+async function probeAccountSetting(port, logCtx = {}) {
+  const url = selectors.ACCOUNT_SETTING_URL
+  const navAt = Date.now()
+  await cdpNavigate.navigateToUrl(port, url, 20000)
+  await new Promise(r => setTimeout(r, 1500))
+  logNative('jddj.scrape.accountSetting.navigate', {
+    runId: logCtx.runId || null,
+    envId: logCtx.envId || null,
+    url,
+    elapsedMs: Date.now() - navAt
+  })
+  const dom = await cdpNavigate.cdpEvaluateOn(port, buildAccountSettingEvalScript(), {
+    preferUrlRe: /store\.jddj\.com|jddj\.com/i,
+    timeoutMs: 15000
+  })
+  logNative('jddj.scrape.accountSetting.dom', {
+    runId: logCtx.runId || null,
+    envId: logCtx.envId || null,
+    href: (dom && dom.href) || null,
+    looksLogin: !!(dom && dom.looksLogin),
+    hasAccountName: !!(dom && dom.accountName)
+  })
+  return dom
+}
+
 /**
  * @param {number} port CDP debugging port
  * @param {{ entryUrl?: string, collectMs?: number, logContext?: { runId?: string, envId?: string } }} [options]
@@ -512,7 +602,9 @@ async function scrapeJddj(port, options = {}) {
           fetchedAt,
           ok: false,
           error: '登录失效或未登录京东到家商家后台',
-          businessStatus: '未知'
+          businessStatus: '未知',
+          sessionAlive: false,
+          sessionProbe: 'homepage'
         })
         logScrapeResult(loginFail, {
           ...scrapeExtra,
@@ -567,7 +659,9 @@ async function scrapeJddj(port, options = {}) {
       const noSignal = emptyResult({
         fetchedAt,
         ok: false,
-        error: '未能解析店铺/营业状态/订单（可能未登录或页面结构变更）'
+        error: '未能解析店铺/营业状态/订单（可能未登录或页面结构变更）',
+        sessionAlive: false,
+        sessionProbe: 'homepage'
       })
       logScrapeResult(noSignal, {
         ...scrapeExtra,
@@ -577,15 +671,76 @@ async function scrapeJddj(port, options = {}) {
       return noSignal
     }
 
+    const statusNorm = normalizeBusinessStatus(merged.businessStatus)
+    let sessionAlive = false
+    let accountName = null
+    let sessionProbe = 'homepage'
+    let probeError = null
+
+    if (isKnownBusinessStatus(statusNorm)) {
+      sessionAlive = true
+      sessionProbe = 'homepage'
+    } else {
+      // 首页无营业状态：账号设置页二次探活
+      try {
+        const acct = await probeAccountSetting(port, logCtx)
+        sessionProbe = 'accountSetting'
+        if (acct && acct.looksLogin && !acct.accountName) {
+          sessionAlive = false
+          probeError = '登录失效或未登录京东到家商家后台（账号设置页）'
+        } else if (acct && acct.accountName) {
+          sessionAlive = true
+          accountName = String(acct.accountName).trim()
+        } else {
+          sessionAlive = false
+          probeError = '账号设置页未能读取账号信息（可能已掉线或页面结构变更）'
+        }
+      } catch (err) {
+        sessionProbe = 'accountSetting'
+        sessionAlive = false
+        probeError = (err && err.message) || String(err)
+        warnNative('jddj.scrape.accountSetting', {
+          runId: logCtx.runId || null,
+          envId: logCtx.envId || null,
+          error: probeError
+        })
+      }
+    }
+
+    if (!sessionAlive) {
+      const dead = emptyResult({
+        shopName: merged.shopName,
+        shopId: merged.shopId || null,
+        shopIdSource: merged.shopIdSource || null,
+        businessStatus: statusNorm,
+        orders: merged.orders || [],
+        fetchedAt,
+        ok: false,
+        error: probeError || '会话探测失败',
+        sessionAlive: false,
+        accountName: accountName || null,
+        sessionProbe
+      })
+      logScrapeResult(dead, {
+        ...scrapeExtra,
+        looksLogin: !!(dom && dom.looksLogin),
+        href: (dom && dom.href) || null
+      })
+      return dead
+    }
+
     const okResult = {
       shopName: merged.shopName,
       shopId: merged.shopId || null,
       shopIdSource: merged.shopIdSource || null,
-      businessStatus: normalizeBusinessStatus(merged.businessStatus),
+      businessStatus: statusNorm,
       orders: merged.orders || [],
       fetchedAt,
       ok: true,
-      error: null
+      error: null,
+      sessionAlive: true,
+      accountName: accountName || null,
+      sessionProbe
     }
     logScrapeResult(okResult, {
       ...scrapeExtra,
@@ -597,7 +752,8 @@ async function scrapeJddj(port, options = {}) {
     const fail = emptyResult({
       fetchedAt,
       ok: false,
-      error: (err && err.message) || String(err)
+      error: (err && err.message) || String(err),
+      sessionAlive: false
     })
     logScrapeResult(fail, {
       runId: logCtx.runId || null,
@@ -611,5 +767,7 @@ module.exports = {
   scrapeJddj,
   emptyResult,
   normalizeBusinessStatus,
-  extractFromJsonPayload
+  extractFromJsonPayload,
+  probeAccountSetting,
+  isKnownBusinessStatus
 }

@@ -4,6 +4,9 @@
 
 const DEFAULT_ENTRY_URL = 'https://store.jddj.com/'
 
+/** 账号设置页：首页无营业状态时二次探活 */
+const ACCOUNT_SETTING_URL = 'https://store.jddj.com/plus/auth/accountSetting'
+
 /** 登录失效相关文案（DOM 兜底） */
 const LOGIN_HINTS = [
   '请登录',
@@ -64,6 +67,14 @@ const DOM = {
     '.store-header .store-status',
     '[data-testid="business-status"]'
   ],
+  /** 账号设置页「账号」值（多候选；DOM 脚本另有文案兜底） */
+  accountName: [
+    '[class*="accountSetting"] [class*="account"] [class*="value"]',
+    '[class*="account-setting"] [class*="account-name"]',
+    '[data-testid="account-name"]',
+    '.ant-form-item:first-child .ant-form-item-control-input-content',
+    '.el-form-item:first-child .el-form-item__content'
+  ],
   orderRows: [
     'table tbody tr',
     '[class*="order-list"] [class*="order-item"]',
@@ -81,6 +92,7 @@ const BUSINESS_STATUS_MAP = [
 
 module.exports = {
   DEFAULT_ENTRY_URL,
+  ACCOUNT_SETTING_URL,
   LOGIN_HINTS,
   XHR_URL_PATTERNS,
   DOM,

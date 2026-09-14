@@ -302,6 +302,18 @@ $serverLibDest = Join-Path $stagingRoot "server\lib"
 New-Item -ItemType Directory -Path $serverLibDest -Force | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "server\lib\*") -Destination $serverLibDest -Recurse -Force
 Copy-Item -Path (Join-Path $repoRoot "config\chrome-bin.paths.json") -Destination (Join-Path $stagingRoot "config\chrome-bin.paths.json") -Force
+
+# 内置密码同步扩展模板（native-runtime 从 repoRoot/extensions/password-sync 拷到 Workers）
+$extSrc = Join-Path $repoRoot "extensions\password-sync"
+$extDest = Join-Path $stagingRoot "extensions\password-sync"
+if (Test-Path $extSrc) {
+  New-Item -ItemType Directory -Path $extDest -Force | Out-Null
+  Copy-Item -Path (Join-Path $extSrc "*") -Destination $extDest -Recurse -Force
+  Write-Host "Copied extensions/password-sync"
+} else {
+  Write-Warning "extensions/password-sync missing; password-sync extension will not load in packaged build"
+}
+
 # cross-platform-prep: native-runtime / profile-sync / crx-store require ../../config/vb-paths
 $vbPathsSrc = Join-Path $repoRoot "config\vb-paths.js"
 if (-not (Test-Path $vbPathsSrc)) {

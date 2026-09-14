@@ -233,12 +233,23 @@
       <el-table-column
         :label="$t('browser.lastRefresh')"
         column-key="lastRefresh"
-        :width="columnWidths.lastRefresh || 130"
+        :width="columnWidths.lastRefresh || 160"
         align="center"
         resizable
       >
         <template slot-scope="{ row }">
-          <span>{{ jddjLastRefreshAt(row) || '—' }}</span>
+          <div class="last-refresh-cell">
+            <span>{{ jddjLastRefreshAt(row) || '—' }}</span>
+            <el-tooltip
+              v-if="jddjMaybeOffline(row)"
+              :content="jddjOfflineHint(row)"
+              placement="top"
+            >
+              <el-tag size="mini" type="danger" class="jddj-offline-tag">
+                {{ $t('browser.jddjMaybeOffline') }}
+              </el-tag>
+            </el-tooltip>
+          </div>
         </template>
       </el-table-column>
 
@@ -311,24 +322,6 @@
                 <span v-if="jddjHasSnapshot(row)" class="jddj-status-inline">
                   · {{ jddjBusinessStatus(row) }}
                 </span>
-                <el-tooltip
-                  v-if="jddjMaybeOffline(row)"
-                  :content="$t('browser.jddjMaybeOfflineHint')"
-                  placement="top"
-                >
-                  <el-tag size="mini" type="warning" class="jddj-offline-tag">
-                    {{ $t('browser.jddjMaybeOffline') }}
-                  </el-tag>
-                </el-tooltip>
-                <el-tooltip
-                  v-else-if="jddjQueryFailed(row)"
-                  :content="jddjQueryFailedHint(row)"
-                  placement="top"
-                >
-                  <el-tag size="mini" type="danger" class="jddj-offline-tag">
-                    {{ $t('browser.jddjFetchFailed') }}
-                  </el-tag>
-                </el-tooltip>
               </div>
             </div>
             <div class="jddj-controls">
@@ -604,14 +597,19 @@
                         style="width: 200px"
                         clearable
                       />
-                      <el-button
+                      <el-tooltip
                         v-if="dialogStatus === 'update' && form.id"
-                        size="small"
-                        :loading="passwordVaultExportLoading"
-                        @click="exportLocalPasswordsToForm"
+                        :content="$t('browser.passwordVault.exportLocalTip')"
+                        placement="top"
                       >
-                        {{ $t('browser.passwordVault.exportLocal') }}
-                      </el-button>
+                        <el-button
+                          size="small"
+                          :loading="passwordVaultExportLoading"
+                          @click="exportLocalPasswordsToForm"
+                        >
+                          {{ $t('browser.passwordVault.exportLocal') }}
+                        </el-button>
+                      </el-tooltip>
                     </div>
                     <div style="margin-top: 4px; color: #909399; font-size: 12px; line-height: 1.4">
                       {{ $t('browser.passwordVault.hint') }}
@@ -1779,6 +1777,7 @@ export default {
         }
       }
       updateRuningState().catch(() => {})
+      if (id) this.maybeRefreshJddjAfterBrowserExit(id)
     })
     this._runStateTimer = setInterval(() => {
       updateRuningState().catch(() => {})
@@ -1792,6 +1791,12 @@ export default {
       this._runStateTimer = null
     }
     this.stopJddjSchedule()
+    if (this._jddjExitRefreshTimers) {
+      Object.keys(this._jddjExitRefreshTimers).forEach(id => {
+        clearTimeout(this._jddjExitRefreshTimers[id])
+      })
+      this._jddjExitRefreshTimers = null
+    }
     if (typeof this._unsubBrowserExited === 'function') {
       this._unsubBrowserExited()
       this._unsubBrowserExited = null
@@ -1847,6 +1852,34 @@ export default {
       if (!row) return false
       return !!(row.autoJddj || row.jddjAutoRefresh)
     },
+    /**
+     * 关窗/停止后：若该环境开了自动刷新，延迟静默 scrape 一次（不依赖责任机定时器）。
+     * 按 envId 防抖，避免 stop + exit 双触发。
+     */
+    maybeRefreshJddjAfterBrowserExit(envId) {
+      const id = String(envId || '')
+      if (!id) return
+      const row = (this.list || []).find(r => String(r.id) === id)
+      if (!row || !this.isJddjAutoEnabled(row)) return
+      if (row.jddjLoading) return
+      if (!this._jddjExitRefreshTimers) this._jddjExitRefreshTimers = {}
+      if (this._jddjExitRefreshTimers[id]) {
+        clearTimeout(this._jddjExitRefreshTimers[id])
+      }
+      this._jddjExitRefreshTimers[id] = setTimeout(() => {
+        delete this._jddjExitRefreshTimers[id]
+        const current = (this.list || []).find(r => String(r.id) === id)
+        if (!current || !this.isJddjAutoEnabled(current) || current.jddjLoading) return
+        this.handleRefreshJddj(current, { silent: true }).catch(err => {
+          console.warn('[jddj] exit refresh failed', id, err && err.message ? err.message : err)
+          this.appendNativeLog('WARN', 'jddj.exit.refresh', {
+            envId: id,
+            error: err && err.message ? err.message : String(err)
+          })
+        })
+        this.appendNativeLog('INFO', 'jddj.exit.refresh', { envId: id })
+      }, 1000)
+    },
     jddjShopId(row) {
       const snap = this.getJddjSnapshot(row)
       return (snap && snap.shopId && String(snap.shopId).trim()) || ''
@@ -1872,7 +1905,7 @@ export default {
       if (shopId) parts.push('门店ID: ' + shopId)
       const status = this.jddjBusinessStatus(row)
       if (status) parts.push(status)
-      if (this.jddjMaybeOffline(row)) parts.push(this.$t('browser.jddjMaybeOfflineHint'))
+      if (this.jddjMaybeOffline(row)) parts.push(this.jddjOfflineHint(row))
       return parts.join(' · ')
     },
     jddjOrdersList(row) {
@@ -1930,17 +1963,25 @@ export default {
       const snap = this.getJddjSnapshot(row)
       return this.formatJddjTime(snap && snap.lastRefreshAt)
     },
+    jddjOfflineHint(row) {
+      if (this.jddjQueryFailed(row)) return this.jddjQueryFailedHint(row)
+      return this.$t('browser.jddjMaybeOfflineHint')
+    },
     jddjMaybeOffline(row) {
       const snap = this.getJddjSnapshot(row)
       if (!snap) return false
+      if (snap.ok === false) return true
+      if (snap.sessionAlive === false) return true
+      const err = String(snap.error || '')
+      if (/登录失效|未登录|请登录|登录已过期|重新登录/i.test(err)) return true
+      // 兼容旧快照：状态未知且从未探活成功 → 仍视为掉线
+      if (snap.businessStatus === '未知' && snap.sessionAlive !== true && !snap.accountName) {
+        return true
+      }
       if (!this.isJddjAutoEnabled(row)) return false
       const last = snap.lastRefreshAt
       if (!last) return true
-      const ms =
-        Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) ||
-        this.jddjScheduleIntervalMs ||
-        30 * 60 * 1000
-      const staleMs = ms * 2
+      const staleMs = 12 * 60 * 60 * 1000
       const t = new Date(last).getTime()
       if (Number.isNaN(t)) return true
       return Date.now() - t > staleMs
@@ -3494,6 +3535,7 @@ export default {
         this.$set(row, 'debuggingPort', null)
         this._launchingIds.delete(id)
         await updateRuningState()
+        this.maybeRefreshJddjAfterBrowserExit(id)
       } catch (err) {
         console.warn('[stopBrowser]', err)
         this.$message.error(
@@ -4289,6 +4331,14 @@ export default {
 .jddj-sub-count {
   cursor: pointer;
   color: #409eff;
+}
+
+.last-refresh-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px;
 }
 
 .jddj-offline-tag {

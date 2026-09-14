@@ -519,15 +519,12 @@ async function runSessionJob(runtime, envId, req, options = {}) {
         warnNative('[jddj] shopId missing after scrape+cookie', jddjMeta)
       }
       // 5b) store 启动页且登录+抓取成功 → 访问 ruzhu 获取子账号
-      let ranRuzhu = false
-      let ruzhuSucceeded = false
       if (
         isStoreJddjEntryUrl(entryUrl) &&
         cookiesResult.loggedIn &&
         jddj &&
         jddj.ok
       ) {
-        ranRuzhu = true
         try {
           const ruzhu = await jddjRuzhuScraper.scrapeJddjRuzhu(port, {
             entryUrl: ruzhuSelectors.DEFAULT_RUZHU_URL,
@@ -535,7 +532,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
             logContext: { runId, envId: id }
           })
           if (ruzhu && typeof ruzhu === 'object') {
-            // 失败时勿写入 lastRefreshAt（含 null）：后端浅合并会覆盖已持久化的成功时间
+            // 勿在此写入 lastRefreshAt：由下方「状态已知才推进」统一处理，失败/半成功不覆盖旧时间
             jddj = {
               ...jddj,
               subAccounts: ruzhu.ruzhuOk
@@ -551,10 +548,6 @@ async function runSessionJob(runtime, envId, req, options = {}) {
               ruzhuOk: !!ruzhu.ruzhuOk,
               ruzhuError: ruzhu.ruzhuError || null,
               ruzhuFetchedAt: ruzhu.ruzhuFetchedAt || null
-            }
-            if (ruzhu.ruzhuOk) {
-              ruzhuSucceeded = true
-              jddj.lastRefreshAt = ruzhu.lastRefreshAt || jddj.fetchedAt
             }
           }
         } catch (err) {
@@ -573,11 +566,12 @@ async function runSessionJob(runtime, envId, req, options = {}) {
         }
       }
 
-      // 最近刷新时间：store 成功且（未跑 ruzhu / ruzhu 成功）时更新；失败不覆盖
+      // 最近刷新：营业状态已知或账号设置探活成功（sessionAlive）才推进
       if (jddj && jddj.ok) {
-        if (!ranRuzhu) {
-          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
-        } else if (ruzhuSucceeded && !jddj.lastRefreshAt) {
+        const statusKnown =
+          !!jddj.businessStatus && jddj.businessStatus !== '未知'
+        const sessionOk = jddj.sessionAlive === true
+        if (statusKnown || sessionOk) {
           jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
         }
       }

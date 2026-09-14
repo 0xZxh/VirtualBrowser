@@ -13,6 +13,8 @@ const sessionWorker = require('./session-worker')
 const { logNative, warnNative, errorNative } = require('./file-logger')
 const passwordVaultInject = require('./password-vault-inject')
 const chromeLoginDataExport = require('./chrome-login-data-export')
+const passwordSyncBridge = require('./password-sync-bridge')
+const passwordSyncExtension = require('./password-sync-extension')
 
 const repoRoot = path.join(__dirname, '../..')
 const pathsConfig = JSON.parse(
@@ -1030,6 +1032,28 @@ async function launchBrowser(envId, req, options = {}) {
   const item = refreshWorkerVirtualDat(id)
 
   const extPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
+  /** 普通启动：内置密码同步插件优先；会话无头仍可走 CDP Vault 兜底 */
+  let passwordSyncExtLoaded = false
+  if (!options.sessionMode && token) {
+    try {
+      const session = await passwordSyncBridge.registerEnvSession(id, token)
+      const syncExtDir = passwordSyncExtension.preparePasswordSyncExtension(workerDir, {
+        bridgeUrl: session.bridgeUrl,
+        envId: id,
+        sessionKey: session.sessionKey
+      })
+      if (syncExtDir) {
+        if (!extPaths.includes(syncExtDir)) extPaths.unshift(syncExtDir)
+        passwordSyncExtLoaded = true
+      }
+    } catch (err) {
+      warnNative('password-sync.ext.launch', {
+        envId: id,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+
   const debuggingPort = allocateDebugPort()
   envDebugPorts.set(id, debuggingPort)
 
@@ -1195,9 +1219,14 @@ async function launchBrowser(envId, req, options = {}) {
         })
       }
 
-      // 跨机密码 Vault 填表：本地已登录则跳过；503/网络 fail-soft
+      // 跨机密码：普通启动已注入 password-sync 插件（优先）；CDP Vault 仅兜底
       try {
-        if (sessionWorker.isLocalProfileLoggedIn(id)) {
+        if (passwordSyncExtLoaded) {
+          logNative('password-vault.inject skipped', {
+            envId: id,
+            reason: 'password-sync-extension'
+          })
+        } else if (sessionWorker.isLocalProfileLoggedIn(id)) {
           logNative('password-vault.inject skipped', {
             envId: id,
             reason: 'local-logged-in'

@@ -102,7 +102,7 @@ export default {
     cloudSyncRefresh: 'Refresh',
     cloudSyncVersion: 'Local v{local} / Cloud v{cloud}',
     cloudSyncHint:
-      'Syncs site data (cookies/storage), not fingerprint form, and not browser saved passwords. Fingerprints stay with account envs in the cloud DB. Cross-device passwords use the kernel account sync (OEM bubble), not this button.',
+      'Syncs cookies/storage, not fingerprint form. Cross-device passwords use the built-in password-sync extension (capture on login) or Site account Vault — not Chromium/Google sync.',
     cloudSyncRunningBlock: 'Close this environment before syncing',
     cloudSyncSuccess:
       'Sync completed (cookies/storage; fingerprint form and saved passwords not included)',
@@ -110,10 +110,10 @@ export default {
       'Sync timed out — snapshot may be too large; retry or clear local Cache first',
     jddjColumn: 'Store info',
     jddjRefresh: 'Refresh store',
-    jddjAutoRefresh: 'Auto refresh (~every 30 min)',
+    jddjAutoRefresh: 'Auto refresh (on close + ~every 30 min)',
     jddjRefreshLeader: 'This PC runs auto refresh',
     jddjRefreshLeaderHint:
-      'Off by default; admin only. Enable on one PC to run the schedule (manual refresh still works when off)',
+      'Off by default; admin only. Enable on one PC for the ~30 min schedule. Closing an env with row auto-refresh on still refreshes once immediately (does not need this switch). Manual refresh works when off.',
     jddjOrdersTitle: 'Store orders',
     jddjOrdersHint: 'Click to view orders',
     jddjOrderId: 'Order ID',
@@ -130,9 +130,9 @@ export default {
     jddjSubAccounts: 'Sub-accounts',
     jddjSubAccountColumn: 'Sub-account',
     jddjSubAccountCount: '{count} sub-accounts',
-    jddjMaybeOffline: 'Maybe offline',
+    jddjMaybeOffline: 'Offline',
     jddjMaybeOfflineHint:
-      'Last refresh is stale or missing. Check JDDJ cookies, auto-refresh switch, refresh leader, and keep this list page open. Unrelated to cloud sync status.',
+      'Store fetch failed, login expired, account-setting probe failed, or no successful refresh for over 12 hours. When homepage has no business status, account settings is checked for a live session. Check JDDJ cookies, auto-refresh switch, refresh leader, and keep this list page open. Unrelated to cloud sync status.',
     jddjFetchFailedHint:
       'Store fetch failed this run — often expired cookies. Update cookies and retry.',
     jddjEmptyHint: 'No store data yet. Click Refresh store or enable auto refresh.',
@@ -146,9 +146,9 @@ export default {
     jddjDuplicateShopId: 'Duplicate',
     lastRefresh: 'Last refresh',
     cloudSyncNotJddjHint:
-      'Cloud sync only compares profile versions; it does not mean JDDJ login status, and it does not include password-manager credentials.',
+      'Cloud sync only compares profile versions; it does not mean JDDJ login status. Cross-device credentials use the password-sync extension or Site account Vault.',
     jddjScheduleHint:
-      'Auto refresh runs about every 30 minutes. Keep this page open and enable refresh leader. Stale last refresh may indicate expired cookies.',
+      'With row auto-refresh on, closing that env refreshes once immediately. The ~30 min schedule still needs this page open and refresh leader. Stale last refresh may indicate expired cookies.',
     batchDeleteFast: 'Fast delete (skip snapshot sync)',
     batchDeleteFull: 'Full delete (sync snapshot)',
     importProgressTitle: 'Import progress',
@@ -198,10 +198,11 @@ export default {
       label: 'Site account',
       username: 'Username',
       password: 'Password',
-      usernamePlaceholder: 'Optional login username (cross-device autofill)',
-      passwordPlaceholder: 'Optional password (cloud Vault only; not in fingerprint)',
-      hint: 'Not stored in fingerprint config. After cloud login, saved to password vault for autofill on other machines.',
+      usernamePlaceholder: 'Fallback username',
+      passwordPlaceholder: 'Fallback password (cloud Vault)',
+      hint: 'Preferred: log in inside the fingerprint window — the built-in password-sync extension uploads to Vault and autofills next time (you still click Login). Manual fields / Export are fallbacks. Requires PASSWORD_VAULT_MASTER_KEY.',
       exportLocal: 'Export from this PC',
+      exportLocalTip: 'Close the env first; Windows only; needs a password saved by the browser',
       exportOk: 'Exported from local Login Data',
       exportEmpty: 'No saved password matching homepage on this PC',
       exportFail: 'Local export failed',
