@@ -8,6 +8,16 @@ export function fetchEnvironments(params = {}) {
   })
 }
 
+/** 批量门店 ID 重复检测（一次请求） */
+export function fetchShopIdDuplicates(shopIds = []) {
+  const ids = [...new Set((shopIds || []).map(s => String(s || '').trim()).filter(Boolean))]
+  return request({
+    url: '/api/environments/shop-id-duplicates',
+    method: 'get',
+    params: { shopIds: ids.join(',') }
+  })
+}
+
 /** 分配浏览器弹窗：轻量分页，仅 id/name/group/ownerId/createdAt */
 export function fetchAssignOptions(params = {}) {
   return request({

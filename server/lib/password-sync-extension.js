@@ -1,8 +1,10 @@
 /**
  * 为每个环境准备内置 password-sync 扩展目录（写入 bridge config）。
+ * 必须放在 Workers/{envId}（user-data-dir）之外，否则指纹内核易 ACCESS_VIOLATION。
  */
 const fs = require('fs')
 const path = require('path')
+const { getExtensionsRoot } = require('../../config/vb-paths')
 const { logNative, warnNative } = require('./file-logger')
 
 const repoRoot = path.join(__dirname, '../..')
@@ -19,16 +21,54 @@ function copyFile(src, dest) {
 }
 
 /**
- * @param {string} workerDir Workers/{envId}
- * @param {{ bridgeUrl: string, envId: string, sessionKey: string }} cfg
- * @returns {string | null} unpacked extension path
+ * @param {string|number} envId
+ * @returns {string}
  */
-function preparePasswordSyncExtension(workerDir, cfg) {
+function getPasswordSyncExtDir(envId) {
+  return path.join(getExtensionsRoot(), 'builtin', 'password-sync', String(envId))
+}
+
+/**
+ * 清理误放在 Workers 内的旧扩展目录（曾导致启动崩溃）。
+ * @param {string} workerDir
+ */
+function cleanupLegacyWorkerExtDir(workerDir) {
+  const legacy = path.join(String(workerDir), '.password-sync-ext')
+  try {
+    if (fs.existsSync(legacy)) {
+      fs.rmSync(legacy, { recursive: true, force: true })
+      logNative('password-sync.ext.legacy-removed', { path: legacy })
+    }
+  } catch (err) {
+    warnNative('password-sync.ext.legacy-remove-failed', {
+      path: legacy,
+      error: err && err.message ? err.message : String(err)
+    })
+  }
+}
+
+/**
+ * @param {string|number} envId
+ * @param {{ bridgeUrl: string, envId: string, sessionKey: string }} cfg
+ * @param {{ workerDir?: string }} [opts]
+ * @returns {string | null} unpacked extension path（在 Extensions/ 下，非 Workers）
+ */
+function preparePasswordSyncExtension(envId, cfg, opts = {}) {
   if (!fs.existsSync(TEMPLATE_DIR)) {
     warnNative('password-sync.ext missing-template', { path: TEMPLATE_DIR })
     return null
   }
-  const outDir = path.join(String(workerDir), '.password-sync-ext')
+  if (opts.workerDir) {
+    cleanupLegacyWorkerExtDir(opts.workerDir)
+  }
+  const id = String((cfg && cfg.envId) || envId)
+  const outDir = getPasswordSyncExtDir(id)
+  // 硬拒绝：扩展绝不能落在 Workers（user-data-dir）内
+  const workersNeedle = `${path.sep}Workers${path.sep}`
+  if (outDir.includes(workersNeedle) || /[\\/]Workers[\\/]/i.test(outDir)) {
+    warnNative('password-sync.ext.reject-workers-path', { outDir })
+    return null
+  }
   try {
     ensureDir(outDir)
     for (const name of COPY_FILES) {
@@ -41,7 +81,7 @@ function preparePasswordSyncExtension(workerDir, cfg) {
     }
     const config = {
       bridgeUrl: String((cfg && cfg.bridgeUrl) || ''),
-      envId: String((cfg && cfg.envId) || ''),
+      envId: id,
       sessionKey: String((cfg && cfg.sessionKey) || ''),
       enabled: !!(cfg && cfg.bridgeUrl && cfg.envId && cfg.sessionKey)
     }
@@ -66,5 +106,7 @@ function getTemplateDir() {
 
 module.exports = {
   preparePasswordSyncExtension,
+  getPasswordSyncExtDir,
+  cleanupLegacyWorkerExtDir,
   getTemplateDir
 }

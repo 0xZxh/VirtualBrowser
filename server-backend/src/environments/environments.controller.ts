@@ -32,9 +32,11 @@ export class EnvironmentsController {
     @Query('sortBy') sortBy?: string,
     @Query('sortOrder') sortOrder?: string,
     @Query('shopId') shopId?: string,
-    @Query('ownerId') ownerId?: string
+    @Query('ownerId') ownerId?: string,
+    @Query('view') view?: string
   ) {
     // Always return paginated shape for list UI; defaults page=1 limit=20
+    // view=summary：列表摘要（无 cookie）；缺省完整 payload，兼容旧客户端
     const data = await this.environmentsService.listPage(req.user, {
       page: page != null && page !== '' ? Number(page) : 1,
       limit: limit != null && limit !== '' ? Number(limit) : 20,
@@ -43,8 +45,23 @@ export class EnvironmentsController {
       sortBy,
       sortOrder,
       shopId,
-      ownerId
+      ownerId,
+      view
     })
+    return { code: 0, data }
+  }
+
+  /** 批量门店 ID 重复检测（轻量 count），供列表页一次请求 */
+  @Get('shop-id-duplicates')
+  async shopIdDuplicates(
+    @Req() req: { user: UserRecord },
+    @Query('shopIds') shopIds?: string
+  ) {
+    const list = String(shopIds || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+    const data = await this.environmentsService.listDuplicateShopIds(req.user, list)
     return { code: 0, data }
   }
 

@@ -102,7 +102,7 @@ export default {
     cloudSyncRefresh: 'Refresh',
     cloudSyncVersion: 'Local v{local} / Cloud v{cloud}',
     cloudSyncHint:
-      'Syncs cookies/storage, not fingerprint form. Cross-device passwords use the built-in password-sync extension (capture on login) or Site account Vault — not Chromium/Google sync.',
+      'Syncs cookies/storage, not fingerprint form. Cross-device passwords use the built-in password-sync extension (page “录入账号” or capture on login) — not Chromium/Google sync.',
     cloudSyncRunningBlock: 'Close this environment before syncing',
     cloudSyncSuccess:
       'Sync completed (cookies/storage; fingerprint form and saved passwords not included)',
@@ -132,7 +132,7 @@ export default {
     jddjSubAccountCount: '{count} sub-accounts',
     jddjMaybeOffline: 'Offline',
     jddjMaybeOfflineHint:
-      'Store fetch failed, login expired, account-setting probe failed, or no successful refresh for over 12 hours. When homepage has no business status, account settings is checked for a live session. Check JDDJ cookies, auto-refresh switch, refresh leader, and keep this list page open. Unrelated to cloud sync status.',
+      'Store fetch failed, login expired, account-setting probe failed, or no successful refresh for over 12 hours. When homepage has no business status, account settings is checked for a live session. Check JDDJ cookies, auto-refresh switch, refresh leader, and keep the client running (minimized is OK). Unrelated to cloud sync status.',
     jddjFetchFailedHint:
       'Store fetch failed this run — often expired cookies. Update cookies and retry.',
     jddjEmptyHint: 'No store data yet. Click Refresh store or enable auto refresh.',
@@ -146,9 +146,9 @@ export default {
     jddjDuplicateShopId: 'Duplicate',
     lastRefresh: 'Last refresh',
     cloudSyncNotJddjHint:
-      'Cloud sync only compares profile versions; it does not mean JDDJ login status. Cross-device credentials use the password-sync extension or Site account Vault.',
+      'Cloud sync only compares profile versions; it does not mean JDDJ login status. Cross-device credentials use the password-sync extension (page “录入账号”).',
     jddjScheduleHint:
-      'With row auto-refresh on, closing that env refreshes once immediately. The ~30 min schedule still needs this page open and refresh leader. Stale last refresh may indicate expired cookies.',
+      'With row auto-refresh on, closing that env refreshes once immediately. The ~30 min schedule needs the client running (minimized is OK) and refresh leader on. Stale last refresh may indicate expired cookies.',
     batchDeleteFast: 'Fast delete (skip snapshot sync)',
     batchDeleteFull: 'Full delete (sync snapshot)',
     importProgressTitle: 'Import progress',
@@ -195,20 +195,8 @@ export default {
       copied: 'Copied'
     },
     passwordVault: {
-      label: 'Site account',
-      username: 'Username',
-      password: 'Password',
-      usernamePlaceholder: 'Fallback username',
-      passwordPlaceholder: 'Fallback password (cloud Vault)',
-      hint: 'Preferred: log in inside the fingerprint window — the built-in password-sync extension uploads to Vault and autofills next time (you still click Login). Manual fields / Export are fallbacks. Requires PASSWORD_VAULT_MASTER_KEY.',
-      exportLocal: 'Export from this PC',
-      exportLocalTip: 'Close the env first; Windows only; needs a password saved by the browser',
-      exportOk: 'Exported from local Login Data',
-      exportEmpty: 'No saved password matching homepage on this PC',
-      exportFail: 'Local export failed',
-      saveOk: 'Site account synced to Vault',
-      saveFail: 'Vault sync failed (environment still saved)',
-      loadFail: 'Failed to load Vault'
+      launchPluginOk: 'Started with password-sync extension (use “录入账号” in the page)',
+      launchPluginDegraded: 'Started without password-sync extension (degraded)'
     },
     homepage: 'HomePage',
     homepage_tips: 'Please enter homepage URL',

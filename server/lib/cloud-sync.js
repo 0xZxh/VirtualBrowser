@@ -40,6 +40,50 @@ function writeLocalCloudMeta(envId, meta) {
   fs.writeFileSync(getCloudMetaPath(envId), JSON.stringify(meta, null, 2), 'utf8')
 }
 
+function getCrashSkipPath(envId) {
+  return path.join(profileSync.getSnapshotsDir(envId), 'crash-skip-version.json')
+}
+
+/**
+ * 记录曾导致 ACCESS_VIOLATION 的云端 version，避免反复 pull 同一份脏快照。
+ * @returns {number|null}
+ */
+function readCrashSkipVersion(envId) {
+  const file = getCrashSkipPath(envId)
+  if (!fs.existsSync(file)) return null
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const v = Number(raw && raw.version)
+    return Number.isFinite(v) ? v : null
+  } catch {
+    return null
+  }
+}
+
+function markCrashSkipVersion(envId, version) {
+  const v = Number(version)
+  if (!Number.isFinite(v) || v <= 0) return null
+  const dir = profileSync.getSnapshotsDir(envId)
+  fs.mkdirSync(dir, { recursive: true })
+  const payload = {
+    envId: String(envId),
+    version: v,
+    markedAt: new Date().toISOString()
+  }
+  fs.writeFileSync(getCrashSkipPath(envId), JSON.stringify(payload, null, 2), 'utf8')
+  logNative('cloud.crash-skip.mark', { envId: String(envId), version: v })
+  return v
+}
+
+function clearCrashSkipVersion(envId) {
+  const file = getCrashSkipPath(envId)
+  try {
+    if (fs.existsSync(file)) fs.unlinkSync(file)
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -239,6 +283,26 @@ async function downloadSnapshot(envId, workerDir, token) {
   const version = res.headers.get('x-profile-version')
   const updatedAt = res.headers.get('x-profile-updated-at')
 
+  // 拒绝过小快照，避免把空 zip 解压进 Workers（污染本机会话）
+  const MIN_BYTES = 2048
+  if (buffer.length < MIN_BYTES) {
+    warnNative('cloud.api', {
+      method: 'GET',
+      path: apiPath,
+      status: res.status,
+      elapsedMs,
+      envId: String(envId),
+      bytes: buffer.length,
+      error: 'snapshot-too-small'
+    })
+    const err = new Error(
+      `云端 profile 快照过小（${buffer.length} bytes），已拒绝拉取以免覆盖本地`
+    )
+    err.code = 'CLOUD_SNAPSHOT_TOO_SMALL'
+    err.bytes = buffer.length
+    throw err
+  }
+
   const tmpDir = profileSync.getSnapshotsDir(envId)
   fs.mkdirSync(tmpDir, { recursive: true })
   const tmpZip = path.join(tmpDir, `cloud-pull-${Date.now()}.zip`)
@@ -265,7 +329,7 @@ async function downloadSnapshot(envId, workerDir, token) {
     version: meta.version,
     extracted: result && result.extracted
   })
-  return { ...result, cloudMeta: meta }
+  return { ...result, cloudMeta: meta, bytes: buffer.length }
 }
 
 async function shouldPullFromCloud(envId, workerDir, token) {
@@ -275,7 +339,37 @@ async function shouldPullFromCloud(envId, workerDir, token) {
   const localCloudMeta = readLocalCloudMeta(envId)
   const hasLocal = profileSync.hasLocalSyncData(workerDir)
 
+  // 曾用该 version 启动导致内核 AV：不要再拉同一份盖回 Workers
+  const crashSkip = readCrashSkipVersion(envId)
+  if (
+    crashSkip != null &&
+    cloudMeta.version != null &&
+    Number(cloudMeta.version) === Number(crashSkip)
+  ) {
+    return {
+      pull: false,
+      reason: 'crash-skip-version',
+      cloudMeta,
+      localCloudMeta,
+      crashSkipVersion: crashSkip
+    }
+  }
+
+  // 云端已被空包污染时不要覆盖本机
+  const cloudSize = Number(cloudMeta.size)
+  if (Number.isFinite(cloudSize) && cloudSize > 0 && cloudSize < 2048 && hasLocal) {
+    return { pull: false, reason: 'cloud-snapshot-too-small', cloudMeta, localCloudMeta }
+  }
+
   if (!hasLocal) {
+    // 无本地数据且云端过小：也不拉，交给上层重建/提示
+    if (Number.isFinite(cloudSize) && cloudSize > 0 && cloudSize < 2048) {
+      return { pull: false, reason: 'cloud-snapshot-too-small', cloudMeta, localCloudMeta }
+    }
+    // 无本地但云端是已知崩溃版本：也不拉
+    if (crashSkip != null && cloudMeta.version != null && Number(cloudMeta.version) === Number(crashSkip)) {
+      return { pull: false, reason: 'crash-skip-version', cloudMeta, localCloudMeta, crashSkipVersion: crashSkip }
+    }
     return { pull: true, reason: 'no-local-data', cloudMeta, localCloudMeta }
   }
 
@@ -300,5 +394,8 @@ module.exports = {
   shouldPullFromCloud,
   shouldUploadToCloud,
   readLocalCloudMeta,
-  writeLocalCloudMeta
+  writeLocalCloudMeta,
+  readCrashSkipVersion,
+  markCrashSkipVersion,
+  clearCrashSkipVersion
 }

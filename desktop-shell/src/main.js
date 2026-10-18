@@ -1,6 +1,6 @@
 const fs = require('fs')
 const path = require('path')
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, dialog, powerMonitor } = require('electron')
 const { handleNativeIpc, nativeRuntime } = require('./native-ipc')
 const { appRoot } = require('./paths')
 const { getLogsDir } = require(path.join(appRoot, 'config/vb-paths'))
@@ -78,7 +78,9 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      // 挂机最小化时保持定时器可用，避免到家 Cookie 约 12h 后失效
+      backgroundThrottling: false
     }
   })
 
@@ -100,8 +102,35 @@ function createWindow() {
   })
 }
 
+function notifyRendererPowerResume(reason) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop-power-resume', { reason: reason || 'resume' })
+  }
+}
+
 ipcMain.handle('native-call', async (_event, payload) => {
   return handleNativeIpc(payload)
+})
+
+/** 渲染进程同步读取 cloudApiBase（file:// 下 /prod-api 不可用） */
+ipcMain.on('desktop-get-cloud-api-base', event => {
+  try {
+    const cfg = readClientConfig()
+    event.returnValue = cfg.cloudApiBase ? String(cfg.cloudApiBase).replace(/\/$/, '') : ''
+  } catch (_) {
+    event.returnValue = ''
+  }
+})
+
+/** 渲染进程同步读取 productVersion（用于顶栏版本展示） */
+ipcMain.on('desktop-get-product-version', event => {
+  try {
+    const cfg = readClientConfig()
+    const v = cfg.productVersion != null ? String(cfg.productVersion).trim() : ''
+    event.returnValue = v || 'dev'
+  } catch (_) {
+    event.returnValue = 'dev'
+  }
 })
 
 ipcMain.handle('desktop-open-external', async (_event, url) => {
@@ -146,9 +175,25 @@ ipcMain.handle('desktop-open-devtools', async () => {
   return { ok: true }
 })
 
-function notifyBrowserExited(envId) {
+function notifyBrowserExited(envId, info) {
+  // dist UI 可能尚未包含 abnormal 判断；启动失败/异常崩溃时不要发事件，避免 jddj.exit.refresh 并发再启
+  if (info && (info.abnormal || info.duringLaunch)) {
+    console.log('[desktop-shell] skip browser-exited (abnormal/duringLaunch)', {
+      envId: String(envId),
+      code: info.code != null ? info.code : null,
+      abnormal: !!info.abnormal,
+      duringLaunch: !!info.duringLaunch
+    })
+    return
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('browser-exited', { envId: String(envId) })
+    const payload = {
+      envId: String(envId),
+      code: info && info.code != null ? info.code : null,
+      abnormal: !!(info && info.abnormal),
+      duringLaunch: !!(info && info.duringLaunch)
+    }
+    mainWindow.webContents.send('browser-exited', payload)
   }
 }
 
@@ -176,6 +221,13 @@ app.whenReady().then(() => {
 
   if (typeof nativeRuntime.setBrowserExitListener === 'function') {
     nativeRuntime.setBrowserExitListener(notifyBrowserExited)
+  }
+
+  try {
+    powerMonitor.on('resume', () => notifyRendererPowerResume('resume'))
+    powerMonitor.on('unlock-screen', () => notifyRendererPowerResume('unlock-screen'))
+  } catch (err) {
+    console.warn('[desktop-shell] powerMonitor unavailable:', err && err.message)
   }
 
   createWindow()

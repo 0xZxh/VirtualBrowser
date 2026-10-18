@@ -52,12 +52,19 @@ const envDebugPorts = new Map()
 /** @type {Set<number>} */
 const allocatedDebugPorts = new Set()
 
-/** @type {((envId: string) => void) | null} */
+/** @type {((envId: string, info?: { code?: number|null, abnormal?: boolean, duringLaunch?: boolean }) => void) | null} */
 let browserExitListener = null
 
 function setBrowserExitListener(fn) {
   browserExitListener = typeof fn === 'function' ? fn : null
 }
+
+/** 正在 launchBrowser 中的 env（崩溃 exit 时勿触发 UI 关窗刷新） */
+/** @type {Set<string>} */
+const launchInProgress = new Set()
+
+/** 拒绝上传过小的 profile zip，避免污染云端（曾上传 22 字节空包） */
+const MIN_PROFILE_UPLOAD_BYTES = 2048
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true })
@@ -506,6 +513,23 @@ async function uploadPackedSnapshot(id, zipPath, req) {
   if (!token) {
     throw new Error('未登录，无法上传云快照')
   }
+  let size = 0
+  try {
+    size = fs.statSync(zipPath).size
+  } catch (_) {
+    size = 0
+  }
+  if (size < MIN_PROFILE_UPLOAD_BYTES) {
+    warnNative('cloud.upload', {
+      envId: String(id),
+      skipped: true,
+      reason: 'zip-too-small',
+      size
+    })
+    const err = new Error(`拒绝上传过小的 profile 快照（${size} bytes），避免污染云端`)
+    err.code = 'ZIP_TOO_SMALL'
+    throw err
+  }
 
   const meta = await cloudSync.uploadSnapshot(id, zipPath, token)
   console.log(
@@ -516,6 +540,20 @@ async function uploadPackedSnapshot(id, zipPath, req) {
     'size=',
     meta.size
   )
+  // 成功上传新版本后清除 crash-skip，允许其它机器再拉
+  try {
+    const skip = cloudSync.readCrashSkipVersion(id)
+    if (skip != null && meta && meta.version != null && Number(meta.version) !== Number(skip)) {
+      cloudSync.clearCrashSkipVersion(id)
+      logNative('cloud.crash-skip.clear', {
+        envId: String(id),
+        clearedVersion: skip,
+        newVersion: meta.version
+      })
+    }
+  } catch (_) {
+    /* ignore */
+  }
   return meta
 }
 
@@ -661,6 +699,317 @@ function clearSingletonLocks(workerDir) {
       if (fs.existsSync(p)) fs.unlinkSync(p)
     } catch (err) {
       console.warn('[native-runtime] clear lock failed:', p, err.message)
+    }
+  }
+}
+
+/** Chromium profile 内扩展相关目录（相对 Default/） */
+const EXTENSION_POLLUTION_DIRS = [
+  'Extensions',
+  'Local Extension Settings',
+  'Extension State',
+  'Extension Rules',
+  'Extension Scripts',
+  'Extension Cookies'
+]
+
+/** 可能导致内核 ACCESS_VIOLATION 的 Cookie 相关相对路径 */
+const COOKIE_STORE_REL_PATHS = [
+  'Cookies',
+  'Cookies-journal',
+  'Network/Cookies',
+  'Network/Cookies-journal',
+  'Network/Cookies-wal',
+  'Network/Cookies-shm',
+  'Default/Cookies',
+  'Default/Cookies-journal',
+  'Default/Network/Cookies',
+  'Default/Network/Cookies-journal',
+  'Default/Network/Cookies-wal',
+  'Default/Network/Cookies-shm'
+]
+
+/**
+ * 清空 profile 内 Cookie 存储 + virtual.dat 中的 cookie 字段（保留其余会话文件）。
+ * @returns {{ removed: string[], virtualCleared: boolean }}
+ */
+function stripCookieStores(workerDir) {
+  const removed = []
+  const root = String(workerDir)
+  for (const rel of COOKIE_STORE_REL_PATHS) {
+    const p = path.join(root, rel)
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p)
+        removed.push(rel)
+      }
+    } catch (err) {
+      warnNative('worker.profile.strip-cookie-failed', {
+        path: p,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+  let virtualCleared = false
+  const vdat = path.join(root, 'virtual.dat')
+  try {
+    if (fs.existsSync(vdat)) {
+      const raw = JSON.parse(fs.readFileSync(vdat, 'utf8'))
+      const users = Array.isArray(raw && raw.users) ? raw.users : []
+      for (const u of users) {
+        if (u && typeof u === 'object') {
+          if (u.cookie) u.cookie = { mode: 0, value: [] }
+          if (Array.isArray(u.cookies)) u.cookies = []
+        }
+      }
+      writeJson(vdat, raw && typeof raw === 'object' ? raw : { users })
+      virtualCleared = true
+    }
+  } catch (err) {
+    warnNative('worker.profile.strip-virtual-cookie-failed', {
+      error: err && err.message ? err.message : String(err)
+    })
+  }
+  if (removed.length || virtualCleared) {
+    logNative('worker.profile.strip-cookies', {
+      removed,
+      virtualCleared
+    })
+  }
+  return { removed, virtualCleared }
+}
+
+/** 强制 virtual.dat 内 cookie.mode=0，避免表单 Cookie 再次灌入过大数据 */
+function forceCookieModeOff(workerDir) {
+  const vdat = path.join(String(workerDir), 'virtual.dat')
+  try {
+    if (!fs.existsSync(vdat)) return false
+    const raw = JSON.parse(fs.readFileSync(vdat, 'utf8'))
+    if (!raw || !Array.isArray(raw.users)) return false
+    for (const u of raw.users) {
+      if (u && typeof u === 'object') u.cookie = { mode: 0, value: [] }
+    }
+    writeJson(vdat, raw)
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+/**
+ * 把当前本机已知的云端 version 标为 crash-skip（启动 AV 后调用）。
+ */
+function markLocalCloudVersionAsCrashSkip(envId) {
+  try {
+    const meta = cloudSync.readLocalCloudMeta(envId)
+    if (meta && meta.version != null) {
+      return cloudSync.markCrashSkipVersion(envId, meta.version)
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return null
+}
+
+/**
+ * 清洗曾 --load-extension 留下的 profile 污染，避免脏环境 CDP ECONNREFUSED / 秒退。
+ * 不删 Cookies / Local Storage / IndexedDB。
+ * @param {string} workerDir
+ * @returns {{ removedDirs: string[], prefsCleared: boolean }}
+ */
+function purgeExtensionPollution(workerDir) {
+  const removedDirs = []
+  const defaultDir = path.join(String(workerDir), 'Default')
+  for (const name of EXTENSION_POLLUTION_DIRS) {
+    const p = path.join(defaultDir, name)
+    try {
+      if (fs.existsSync(p)) {
+        fs.rmSync(p, { recursive: true, force: true })
+        removedDirs.push(name)
+      }
+    } catch (err) {
+      warnNative('password-sync.purge.dir-failed', {
+        path: name,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+  // 历史误放在 user-data-dir 内的扩展目录
+  try {
+    passwordSyncExtension.cleanupLegacyWorkerExtDir(workerDir)
+  } catch (_) {
+    /* ignore */
+  }
+
+  let prefsCleared = false
+  for (const prefName of ['Preferences', 'Secure Preferences']) {
+    const prefPath = path.join(defaultDir, prefName)
+    if (!fs.existsSync(prefPath)) continue
+    try {
+      const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'))
+      if (prefs && typeof prefs === 'object' && prefs.extensions != null) {
+        delete prefs.extensions
+        writeJson(prefPath, prefs)
+        prefsCleared = true
+      }
+    } catch (err) {
+      warnNative('password-sync.purge.prefs-failed', {
+        file: prefName,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+
+  if (removedDirs.length || prefsCleared) {
+    logNative('password-sync.purge', {
+      workerDir: String(workerDir),
+      removedDirs,
+      prefsCleared
+    })
+  }
+  return { removedDirs, prefsCleared }
+}
+
+/**
+ * 备份并重建 Workers/{envId}（内核无扩展仍 ACCESS_VIOLATION 时用）。
+ * 备份目录：Workers/{id}.corrupt-{timestamp}，不立即删除以便人工排查。
+ * @returns {{ backupPath: string | null, reset: boolean }}
+ */
+function backupAndResetWorkerProfile(envId, workerDir) {
+  const id = String(envId)
+  const dir = String(workerDir)
+  let backupPath = null
+  try {
+    killStaleWorkerProcesses(id, dir)
+  } catch (_) {
+    /* ignore */
+  }
+  clearSingletonLocks(dir)
+  if (fs.existsSync(dir)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    backupPath = `${dir}.corrupt-${stamp}`
+    try {
+      // 若目标已存在则加后缀
+      let dest = backupPath
+      let n = 0
+      while (fs.existsSync(dest)) {
+        n += 1
+        dest = `${backupPath}-${n}`
+      }
+      backupPath = dest
+      fs.renameSync(dir, backupPath)
+      logNative('worker.profile.backup', { envId: id, backupPath })
+    } catch (err) {
+      warnNative('worker.profile.backup-failed', {
+        envId: id,
+        error: err && err.message ? err.message : String(err)
+      })
+      // rename 失败则尝试 rm（仍继续重建）
+      removeDirSafe(dir)
+      backupPath = null
+    }
+  }
+  ensureDir(dir)
+  try {
+    refreshWorkerVirtualDat(id)
+  } catch (err) {
+    warnNative('worker.profile.refresh-virtual', {
+      envId: id,
+      error: err && err.message ? err.message : String(err)
+    })
+  }
+  logNative('worker.profile.reset', { envId: id, backupPath })
+  return { backupPath, reset: true }
+}
+
+/**
+ * 强制从云端拉取 profile（本地已清空后）。
+ * 若云端 version 已标记为 crash-skip，则跳过，避免把崩溃快照再解压回来。
+ */
+async function forcePullWorkerProfile(envId, req, options = {}) {
+  const id = String(envId)
+  const token = getCloudToken(req)
+  if (!token) {
+    logNative('cloud.pull', { envId: id, pulled: false, reason: 'no-token', force: true })
+    return { pulled: false, reason: 'no-token' }
+  }
+  const workerDir = path.join(workersRoot, id)
+  ensureDir(workerDir)
+  const timeoutMs =
+    options.timeoutMs != null && Number(options.timeoutMs) > 0
+      ? Number(options.timeoutMs)
+      : 60000
+
+  const crashSkip = cloudSync.readCrashSkipVersion(id)
+  if (crashSkip != null) {
+    try {
+      const cloudMeta = await cloudSync.getSnapshotMeta(id, token)
+      if (cloudMeta && cloudMeta.version != null && Number(cloudMeta.version) === Number(crashSkip)) {
+        warnNative('cloud.pull', {
+          envId: id,
+          pulled: false,
+          reason: 'crash-skip-version',
+          force: true,
+          crashSkipVersion: crashSkip
+        })
+        return { pulled: false, reason: 'crash-skip-version', crashSkipVersion: crashSkip }
+      }
+    } catch (err) {
+      warnNative('cloud.pull', {
+        envId: id,
+        force: true,
+        phase: 'crash-skip-meta-check',
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+
+  try {
+    let timer = null
+    const result = await Promise.race([
+      cloudSync.downloadSnapshot(id, workerDir, token),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`cloud force-pull 超时 (${timeoutMs}ms)`))
+        }, timeoutMs)
+      })
+    ]).finally(() => {
+      if (timer) clearTimeout(timer)
+    })
+    if (!result) {
+      logNative('cloud.pull', { envId: id, pulled: false, reason: 'no-cloud-snapshot', force: true })
+      return { pulled: false, reason: 'no-cloud-snapshot' }
+    }
+    const bytes = Number(result.bytes) || 0
+    logNative('cloud.pull', {
+      envId: id,
+      pulled: true,
+      reason: 'force-after-reset',
+      force: true,
+      bytes,
+      extracted: result && result.extracted
+    })
+    return {
+      pulled: true,
+      reason: 'force-after-reset',
+      bytes,
+      extracted: result && result.extracted
+    }
+  } catch (err) {
+    const tooSmall = err && err.code === 'CLOUD_SNAPSHOT_TOO_SMALL'
+    warnNative('cloud.pull', {
+      envId: id,
+      pulled: false,
+      reason: tooSmall ? 'cloud-snapshot-too-small' : 'force-error',
+      force: true,
+      bytes: err && err.bytes,
+      error: err && err.message ? err.message : String(err)
+    })
+    return {
+      pulled: false,
+      reason: tooSmall ? 'cloud-snapshot-too-small' : 'force-error',
+      bytes: err && err.bytes,
+      error: err && err.message ? err.message : String(err)
     }
   }
 }
@@ -828,6 +1177,15 @@ async function prepareWorkerForLaunch(envId, workerDir) {
     exceptPids: killedPids
   }).killed
   clearSingletonLocks(workerDir)
+  // 清洗扩展污染（开过 password-sync / CRX 的脏环境否则易 CDP ECONNREFUSED）
+  try {
+    purgeExtensionPollution(workerDir)
+  } catch (err) {
+    warnNative('password-sync.purge.unexpected', {
+      envId: id,
+      error: err && err.message ? err.message : String(err)
+    })
+  }
   return { killed }
 }
 
@@ -880,7 +1238,13 @@ function attachExitHandler(proc, id, workerDir, req) {
     clearSessionStartupPollution(workerDir)
     if (browserExitListener) {
       try {
-        browserExitListener(id)
+        const abnormal = isAbnormalExitCode(code)
+        const duringLaunch = launchInProgress.has(id)
+        browserExitListener(id, {
+          code: code == null ? null : Number(code),
+          abnormal,
+          duringLaunch
+        })
       } catch (err) {
         console.error('[native-runtime] browserExitListener failed:', err.message)
       }
@@ -983,6 +1347,16 @@ function buildSessionLaunchArgs(options = {}) {
 
 async function launchBrowser(envId, req, options = {}) {
   const id = String(envId)
+  launchInProgress.add(id)
+  try {
+    return await launchBrowserInner(id, req, options)
+  } finally {
+    launchInProgress.delete(id)
+  }
+}
+
+async function launchBrowserInner(envId, req, options = {}) {
+  const id = String(envId)
   if (process.platform !== 'win32') {
     throw new Error(
       `当前为 ${process.platform}：指纹内核 VirtualBrowser.exe 仅支持 Windows。` +
@@ -1031,51 +1405,61 @@ async function launchBrowser(envId, req, options = {}) {
 
   const item = refreshWorkerVirtualDat(id)
 
-  const extPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
-  /** 普通启动：内置密码同步插件优先；会话无头仍可走 CDP Vault 兜底 */
-  let passwordSyncExtLoaded = false
-  if (!options.sessionMode && token) {
+  const userCrxPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
+  /**
+   * 内置密码同步扩展默认开启（外置目录）；VB_PASSWORD_SYNC_EXT=0 可关。
+   */
+  const passwordSyncExtDisabled =
+    String(process.env.VB_PASSWORD_SYNC_EXT || '').trim() === '0'
+  let passwordSyncExtDir = null
+  if (!passwordSyncExtDisabled && !options.sessionMode && token) {
     try {
       const session = await passwordSyncBridge.registerEnvSession(id, token)
-      const syncExtDir = passwordSyncExtension.preparePasswordSyncExtension(workerDir, {
-        bridgeUrl: session.bridgeUrl,
-        envId: id,
-        sessionKey: session.sessionKey
-      })
-      if (syncExtDir) {
-        if (!extPaths.includes(syncExtDir)) extPaths.unshift(syncExtDir)
-        passwordSyncExtLoaded = true
-      }
+      passwordSyncExtDir = passwordSyncExtension.preparePasswordSyncExtension(
+        id,
+        {
+          bridgeUrl: session.bridgeUrl,
+          envId: id,
+          sessionKey: session.sessionKey
+        },
+        { workerDir }
+      )
     } catch (err) {
       warnNative('password-sync.ext.launch', {
         envId: id,
         error: err && err.message ? err.message : String(err)
       })
+      passwordSyncExtDir = null
     }
+  } else {
+    logNative('password-sync.ext.skipped', {
+      envId: id,
+      reason: passwordSyncExtDisabled
+        ? 'disabled-by-env'
+        : options.sessionMode
+          ? 'session-mode'
+          : 'no-token'
+    })
   }
 
-  const debuggingPort = allocateDebugPort()
-  envDebugPorts.set(id, debuggingPort)
-
-  const spawnArgs = [
-    `--worker-id=${id}`,
-    `--user-data-dir=${workerDir}`,
-    `--remote-debugging-port=${debuggingPort}`
-  ]
-
-  const sessionArgs = buildSessionLaunchArgs(options)
-  if (sessionArgs.length) {
-    spawnArgs.push(...sessionArgs)
-    console.log('[native-runtime] session launch args=', sessionArgs)
-  } else if (options.tempLaunchArgs && Array.isArray(options.tempLaunchArgs)) {
-    spawnArgs.push(...options.tempLaunchArgs)
-  }
-
-  if (extPaths.length) {
-    const joined = extPaths.join(',')
-    spawnArgs.push(`--load-extension=${joined}`)
-    spawnArgs.push(`--disable-extensions-except=${joined}`)
-    console.log('[native-runtime] load-extension envId=', id, 'paths=', extPaths)
+  // 曾崩溃的环境：启动前先剥 Cookie，避免「带插件首启崩 → 再剥 → 再启」白白多等一轮
+  const crashSkipVer = cloudSync.readCrashSkipVersion(id)
+  if (crashSkipVer != null && !options.skipCookieStrip && !options.sessionMode) {
+    logNative('worker.profile.prestrip', {
+      envId: id,
+      crashSkipVersion: crashSkipVer,
+      reason: 'crash-skip-before-first-spawn'
+    })
+    try {
+      stripCookieStores(workerDir)
+      forceCookieModeOff(workerDir)
+      purgeExtensionPollution(workerDir)
+    } catch (preErr) {
+      warnNative('worker.profile.prestrip-failed', {
+        envId: id,
+        error: preErr && preErr.message ? preErr.message : String(preErr)
+      })
+    }
   }
 
   const skipUiNavigate = !!options.skipUiNavigate || !!options.sessionMode
@@ -1089,81 +1473,400 @@ async function launchBrowser(envId, req, options = {}) {
       applyStartupPreferences(workerDir, startupUrl)
     }
   }
-  if (startupUrl) {
-    spawnArgs.push(startupUrl)
-    console.log('[native-runtime] startupUrl=', startupUrl)
-  }
 
+  const sessionArgs = buildSessionLaunchArgs(options)
   const windowsHide = !!(options.minimize || options.headlessHint || options.sessionMode)
-  const proc = spawn(innerExe, spawnArgs, {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide
-  })
-  proc.unref()
-  running.set(id, proc)
-  attachExitHandler(proc, id, workerDir, req)
-  console.log('[native-runtime] launchBrowser id=', id, 'debuggingPort=', debuggingPort)
-  logNative('launchBrowser', { envId: id, debuggingPort, sessionMode: !!options.sessionMode })
-
-  // 先等 CDP 就绪再给 UI 成功；否则 spawn 成功但内核秒崩会被误判为「已启动」
   const CDP_READY_MS = 20000
-  let exitWatcher = null
-  try {
-    await Promise.race([
-      cdpNavigate.waitForCdpReady(debuggingPort, CDP_READY_MS),
-      new Promise((_, reject) => {
-        const fail = (code, signal) => {
-          const n = Number(code)
-          const isAccessViolation =
-            n === 3221225477 || n === -1073741819 || (Number.isFinite(n) && (n >>> 0) === 0xc0000005)
-          const codeLabel = isAccessViolation
-            ? `ACCESS_VIOLATION / 0xC0000005 (code=${code})`
-            : `code=${code}${signal ? ` signal=${signal}` : ''}`
-          let hint
-          if (item && item.os && /mac|linux/i.test(String(item.os))) {
-            hint = `当前指纹 OS 为「${item.os}」，在 Windows 内核上易崩溃，请先改为 Win 10/11。`
-          } else {
-            hint =
-              '排查：①删除该环境 Workers/<id> 后重试；②检查杀毒是否拦截 / Chrome-bin 是否完整；③环境数据异常（含 virtual.dat 内过大或异常 Cookie）时可先关闭 Cookie 模式或清空 Cookie 后再试。'
-          }
-          reject(
-            new Error(
+
+  /**
+   * @param {{ includeExtensions: boolean }} launchOpts
+   * @returns {Promise<{ proc: import('child_process').ChildProcess, debuggingPort: number, loadedExtCount: number, passwordSyncExtLoaded: boolean }>}
+   */
+  async function spawnAndWaitCdp(launchOpts) {
+    const includeExtensions = !!launchOpts.includeExtensions
+    /** 恢复后补加载时只挂 password-sync，降低用户 CRX 干扰 */
+    const passwordSyncOnly = !!launchOpts.passwordSyncOnly
+    const extPaths = []
+    let syncLoaded = false
+    if (includeExtensions) {
+      if (!passwordSyncOnly) {
+        for (const p of userCrxPaths) {
+          if (p && !extPaths.includes(p)) extPaths.push(p)
+        }
+      }
+      if (passwordSyncExtDir && !extPaths.includes(passwordSyncExtDir)) {
+        extPaths.unshift(passwordSyncExtDir)
+        syncLoaded = true
+      }
+    }
+
+    // 重试前清残留内核 + 扩展污染，避免端口/profile 锁与脏 Preferences
+    const preparedRetry = await prepareWorkerForLaunch(id, workerDir)
+    if (preparedRetry.killed > 0) {
+      await sleepMs(300)
+    }
+
+    const debuggingPort = allocateDebugPort()
+    envDebugPorts.set(id, debuggingPort)
+
+    const spawnArgs = [
+      `--worker-id=${id}`,
+      `--user-data-dir=${workerDir}`,
+      `--remote-debugging-port=${debuggingPort}`
+    ]
+
+    if (sessionArgs.length) {
+      spawnArgs.push(...sessionArgs)
+      console.log('[native-runtime] session launch args=', sessionArgs)
+    } else if (options.tempLaunchArgs && Array.isArray(options.tempLaunchArgs)) {
+      spawnArgs.push(...options.tempLaunchArgs)
+    }
+
+    if (extPaths.length) {
+      // 只 load-extension，不用 disable-extensions-except（易与 Preferences 扩展态冲突秒退）
+      const joined = extPaths.join(',')
+      spawnArgs.push(`--load-extension=${joined}`)
+      console.log('[native-runtime] load-extension envId=', id, 'paths=', extPaths)
+    }
+
+    if (startupUrl) {
+      spawnArgs.push(startupUrl)
+      console.log('[native-runtime] startupUrl=', startupUrl)
+    }
+
+    const proc = spawn(innerExe, spawnArgs, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide
+    })
+    proc.unref()
+    running.set(id, proc)
+    attachExitHandler(proc, id, workerDir, req)
+    console.log('[native-runtime] launchBrowser id=', id, 'debuggingPort=', debuggingPort)
+    logNative('launchBrowser', {
+      envId: id,
+      debuggingPort,
+      sessionMode: !!options.sessionMode,
+      extCount: extPaths.length,
+      passwordSyncExt: syncLoaded
+    })
+
+    let exitWatcher = null
+    try {
+      await Promise.race([
+        cdpNavigate.waitForCdpReady(debuggingPort, CDP_READY_MS),
+        new Promise((_, reject) => {
+          const fail = (code, signal) => {
+            const n = Number(code)
+            const isAccessViolation =
+              n === 3221225477 ||
+              n === -1073741819 ||
+              (Number.isFinite(n) && (n >>> 0) === 0xc0000005)
+            const codeLabel = isAccessViolation
+              ? `ACCESS_VIOLATION / 0xC0000005 (code=${code})`
+              : `code=${code}${signal ? ` signal=${signal}` : ''}`
+            let hint
+            if (item && item.os && /mac|linux/i.test(String(item.os))) {
+              hint = `当前指纹 OS 为「${item.os}」，在 Windows 内核上易崩溃，请先改为 Win 10/11。`
+            } else {
+              hint =
+                '排查：①删除该环境 Workers/<id> 后重试；②检查杀毒是否拦截 / Chrome-bin 是否完整；③环境数据异常（含 virtual.dat 内过大或异常 Cookie）时可先关闭 Cookie 模式或清空 Cookie 后再试。'
+            }
+            const err = new Error(
               `内核进程异常退出 (${codeLabel})，启动未完成（CDP 未就绪）。${hint}`
             )
-          )
+            err.isAccessViolation = isAccessViolation
+            err.cdpNotReady = true
+            reject(err)
+          }
+          if (proc.exitCode != null || proc.killed) {
+            fail(proc.exitCode, proc.signalCode)
+            return
+          }
+          exitWatcher = (code, signal) => fail(code, signal)
+          proc.once('exit', exitWatcher)
+        })
+      ])
+    } catch (err) {
+      if (proc.exitCode == null && !proc.killed) {
+        try {
+          proc.kill()
+        } catch (_) {
+          /* ignore */
         }
-        if (proc.exitCode != null || proc.killed) {
-          fail(proc.exitCode, proc.signalCode)
-          return
-        }
-        exitWatcher = (code, signal) => fail(code, signal)
-        proc.once('exit', exitWatcher)
+      }
+      running.delete(id)
+      releaseDebugPortForEnv(id)
+      const msg = String((err && err.message) || err)
+      errorNative('launchBrowser CDP ready failed', {
+        envId: id,
+        error: msg,
+        extCount: extPaths.length
       })
-    ])
-  } catch (err) {
-    if (proc.exitCode == null && !proc.killed) {
+      if (
+        !err.cdpNotReady &&
+        /CDP|未就绪|timeout|ECONNREFUSED/i.test(msg)
+      ) {
+        err.cdpNotReady = true
+      }
+      err.loadedExtCount = extPaths.length
+      throw err
+    } finally {
+      if (exitWatcher) {
+        proc.removeListener('exit', exitWatcher)
+      }
+    }
+
+    return {
+      proc,
+      debuggingPort,
+      loadedExtCount: extPaths.length,
+      passwordSyncExtLoaded: syncLoaded
+    }
+  }
+
+  const wantExtensionsFirst =
+    userCrxPaths.length > 0 || !!passwordSyncExtDir
+
+  function isLaunchCrashErr(err) {
+    if (!err) return false
+    if (err.isAccessViolation || err.cdpNotReady) return true
+    return /CDP|未就绪|timeout|ECONNREFUSED|ACCESS_VIOLATION/i.test(
+      String(err && err.message ? err.message : err)
+    )
+  }
+
+  function wrapCdpFail(err) {
+    if (isLaunchCrashErr(err)) {
+      return new Error(
+        `指纹内核未在规定时间内就绪（${err && err.message ? err.message : err}）。请关闭残留的指纹窗口后重试；启动前会自动清理占用该环境的内核进程。`
+      )
+    }
+    return err instanceof Error ? err : new Error(String(err))
+  }
+
+  let debuggingPort
+  let proc
+  let passwordSyncExtLoaded = false
+  /** @type {Error | null} */
+  let lastLaunchErr = null
+
+  /**
+   * 裸启成功后补一次仅 password-sync 的加载；失败则重新裸启并保留，不拖垮整次启动。
+   * @param {string} reason
+   */
+  async function tryUpgradeWithPasswordSync(reason) {
+    if (!passwordSyncExtDir || passwordSyncExtLoaded || !proc || lastLaunchErr) {
+      return
+    }
+    logNative('launch.ext.upgrade-attempt', { envId: id, reason })
+    try {
       try {
-        proc.kill()
+        purgeExtensionPollution(workerDir)
       } catch (_) {
         /* ignore */
       }
-    }
-    running.delete(id)
-    releaseDebugPortForEnv(id)
-    const msg = String((err && err.message) || err)
-    errorNative('launchBrowser CDP ready failed', { envId: id, error: msg })
-    if (/CDP|未就绪|timeout/i.test(msg)) {
-      throw new Error(
-        `指纹内核未在规定时间内就绪（${msg}）。请关闭残留的指纹窗口后重试；启动前会自动清理占用该环境的内核进程。`
-      )
-    }
-    throw err
-  } finally {
-    if (exitWatcher) {
-      proc.removeListener('exit', exitWatcher)
+      const upgraded = await spawnAndWaitCdp({
+        includeExtensions: true,
+        passwordSyncOnly: true
+      })
+      proc = upgraded.proc
+      debuggingPort = upgraded.debuggingPort
+      passwordSyncExtLoaded = !!upgraded.passwordSyncExtLoaded
+      logNative('launch.ext.upgrade-ok', {
+        envId: id,
+        reason,
+        passwordSyncExtLoaded
+      })
+    } catch (upErr) {
+      warnNative('launch.ext.upgrade-failed', {
+        envId: id,
+        reason,
+        error: upErr && upErr.message ? upErr.message : String(upErr)
+      })
+      try {
+        const bareAgain = await spawnAndWaitCdp({ includeExtensions: false })
+        proc = bareAgain.proc
+        debuggingPort = bareAgain.debuggingPort
+        passwordSyncExtLoaded = false
+        logNative('launch.ext.upgrade-fallback-bare', { envId: id, reason })
+      } catch (bareErr) {
+        lastLaunchErr = bareErr
+        warnNative('launch.ext.upgrade-fallback-bare-failed', {
+          envId: id,
+          reason,
+          error: bareErr && bareErr.message ? bareErr.message : String(bareErr)
+        })
+      }
     }
   }
+
+  try {
+    const first = await spawnAndWaitCdp({ includeExtensions: wantExtensionsFirst })
+    proc = first.proc
+    debuggingPort = first.debuggingPort
+    passwordSyncExtLoaded = first.passwordSyncExtLoaded
+  } catch (err) {
+    lastLaunchErr = err
+    // 带扩展失败：再 purge 一次后无扩展重试
+    const canRetryBare =
+      wantExtensionsFirst &&
+      Number(err.loadedExtCount) > 0 &&
+      isLaunchCrashErr(err)
+    if (canRetryBare) {
+      warnNative('launch.ext.disabled-after-crash', {
+        envId: id,
+        loadedExtCount: err.loadedExtCount,
+        error: err && err.message ? err.message : String(err)
+      })
+      try {
+        purgeExtensionPollution(workerDir)
+      } catch (_) {
+        /* ignore */
+      }
+      logNative('launch.ext.retry-without', { envId: id })
+      try {
+        const second = await spawnAndWaitCdp({ includeExtensions: false })
+        proc = second.proc
+        debuggingPort = second.debuggingPort
+        passwordSyncExtLoaded = false
+        lastLaunchErr = null
+        await tryUpgradeWithPasswordSync('after-bare-retry')
+      } catch (err2) {
+        lastLaunchErr = err2
+      }
+    }
+  }
+
+  // 无扩展 AV（插件关 / 裸启仍崩）：先原地剥 Cookie 再启，避免直接大重置
+  if (
+    lastLaunchErr &&
+    isLaunchCrashErr(lastLaunchErr) &&
+    !options._cookieStripDone &&
+    !options.skipCookieStrip
+  ) {
+    markLocalCloudVersionAsCrashSkip(id)
+    warnNative('worker.profile.strip-before-reset', {
+      envId: id,
+      error:
+        lastLaunchErr && lastLaunchErr.message
+          ? lastLaunchErr.message
+          : String(lastLaunchErr),
+      loadedExtCount: lastLaunchErr.loadedExtCount
+    })
+    try {
+      await prepareWorkerForLaunch(id, workerDir)
+      stripCookieStores(workerDir)
+      forceCookieModeOff(workerDir)
+      purgeExtensionPollution(workerDir)
+      const stripped = await spawnAndWaitCdp({ includeExtensions: false })
+      proc = stripped.proc
+      debuggingPort = stripped.debuggingPort
+      passwordSyncExtLoaded = false
+      lastLaunchErr = null
+      logNative('worker.profile.strip-launch-ok', { envId: id })
+      await tryUpgradeWithPasswordSync('after-strip-in-place')
+    } catch (errStripInPlace) {
+      lastLaunchErr = errStripInPlace
+    }
+  }
+
+  // 无扩展仍崩（或一开始就无扩展崩）：备份 Workers → 强制云端 pull → 再启一次
+  if (
+    lastLaunchErr &&
+    isLaunchCrashErr(lastLaunchErr) &&
+    !options.skipWorkerReset &&
+    !options._workerResetDone
+  ) {
+    warnNative('worker.profile.reset-after-crash', {
+      envId: id,
+      error: lastLaunchErr && lastLaunchErr.message ? lastLaunchErr.message : String(lastLaunchErr),
+      loadedExtCount: lastLaunchErr.loadedExtCount
+    })
+    markLocalCloudVersionAsCrashSkip(id)
+    try {
+      await prepareWorkerForLaunch(id, workerDir)
+      const reset = backupAndResetWorkerProfile(id, workerDir)
+      logNative('worker.profile.reset-done', {
+        envId: id,
+        backupPath: reset.backupPath
+      })
+      // 重置后强制 pull；云端空包时：先「备份去 Cookie 恢复」，再失败则空目录启动
+      const pulled = await forcePullWorkerProfile(id, req, { timeoutMs: 60000 })
+      let recovered = !!(pulled && pulled.pulled)
+      if (
+        !recovered &&
+        reset.backupPath &&
+        fs.existsSync(reset.backupPath)
+      ) {
+        warnNative('worker.profile.restore-stripped', {
+          envId: id,
+          backupPath: reset.backupPath,
+          pullReason: pulled.reason
+        })
+        try {
+          removeDirSafe(workerDir)
+          // 复制而非 rename：保留完整 corrupt 备份供人工排查
+          fs.cpSync(reset.backupPath, workerDir, { recursive: true })
+          purgeExtensionPollution(workerDir)
+          stripCookieStores(workerDir)
+          refreshWorkerVirtualDat(id)
+          forceCookieModeOff(workerDir)
+          recovered = true
+        } catch (restoreErr) {
+          warnNative('worker.profile.restore-stripped-failed', {
+            envId: id,
+            error: restoreErr && restoreErr.message ? restoreErr.message : String(restoreErr)
+          })
+        }
+      }
+      try {
+        const third = await spawnAndWaitCdp({ includeExtensions: false })
+        proc = third.proc
+        debuggingPort = third.debuggingPort
+        passwordSyncExtLoaded = false
+        lastLaunchErr = null
+        await tryUpgradeWithPasswordSync('after-strip-recover')
+      } catch (errStrip) {
+        lastLaunchErr = errStrip
+        // 去 Cookie 仍崩：空 Workers 验证内核（需重新登录）
+        if (isLaunchCrashErr(errStrip)) {
+          warnNative('worker.profile.empty-after-crash', {
+            envId: id,
+            error: errStrip && errStrip.message ? errStrip.message : String(errStrip)
+          })
+          removeDirSafe(workerDir)
+          ensureDir(workerDir)
+          try {
+            refreshWorkerVirtualDat(id)
+            forceCookieModeOff(workerDir)
+          } catch (_) {
+            /* ignore */
+          }
+          const fourth = await spawnAndWaitCdp({ includeExtensions: false })
+          proc = fourth.proc
+          debuggingPort = fourth.debuggingPort
+          passwordSyncExtLoaded = false
+          lastLaunchErr = null
+          logNative('worker.profile.empty-launch-ok', { envId: id })
+          await tryUpgradeWithPasswordSync('after-empty-recover')
+        }
+      }
+    } catch (err3) {
+      lastLaunchErr = err3
+    }
+  }
+
+  if (lastLaunchErr) {
+    throw wrapCdpFail(lastLaunchErr)
+  }
+
+  logNative('launchBrowser.done', {
+    envId: id,
+    debuggingPort,
+    passwordSyncExtLoaded,
+    sessionMode: !!options.sessionMode
+  })
 
   const autoCloseMs =
     options.autoCloseMs != null
@@ -1219,7 +1922,7 @@ async function launchBrowser(envId, req, options = {}) {
         })
       }
 
-      // 跨机密码：普通启动已注入 password-sync 插件（优先）；CDP Vault 仅兜底
+      // 跨机密码：插件优先；未加载则 CDP Vault 兜底
       try {
         if (passwordSyncExtLoaded) {
           logNative('password-vault.inject skipped', {
@@ -1291,7 +1994,8 @@ async function launchBrowser(envId, req, options = {}) {
     debuggingPort,
     envId: id,
     startupUrl: startupUrl || null,
-    sessionMode: !!options.sessionMode
+    sessionMode: !!options.sessionMode,
+    passwordSyncExtLoaded
   }
 }
 

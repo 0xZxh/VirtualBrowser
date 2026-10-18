@@ -262,6 +262,7 @@ async function fetchPageFromBackend(query = {}) {
   if (query.sortOrder) params.sortOrder = query.sortOrder
   if (query.shopId) params.shopId = query.shopId
   if (query.ownerId) params.ownerId = query.ownerId
+  if (query.view) params.view = query.view
   const res = await fetchEnvironments(params)
   return parsePagePayload(res.data)
 }
@@ -366,8 +367,19 @@ export async function clearBrowserListCache() {
   await chromeSend('setBrowserList', { users: [] }).catch(() => {})
 }
 
-/** Server-side page for browser list UI. */
+/**
+ * Server-side page for browser list UI.
+ * @param {object} [query]
+ * @param {string} [query.view] - 'summary' 时后端不返回 cookie
+ * @param {boolean} [query.skipBridgeSync] - true 时不写本机 list 缓存（摘要列表默认 true）
+ */
 export async function getBrowserListPage(query = {}) {
+  const view = query.view != null ? String(query.view).trim() : 'summary'
+  const isSummary = view === 'summary'
+  // 摘要列表禁止写 bridge，避免残缺 cookie 覆盖本地缓存
+  const skipBridgeSync =
+    query.skipBridgeSync === true || (query.skipBridgeSync !== false && isSummary)
+
   if (!getToken()) {
     const all = await getBrowserList()
     let next = all.slice()
@@ -421,20 +433,93 @@ export async function getBrowserListPage(query = {}) {
     const page = Math.max(1, Number(query.page) || 1)
     const limit = Math.max(1, Number(query.limit) || 20)
     const start = (page - 1) * limit
-    const items = next.slice(start, start + limit)
-    await mergeSyncToBridge(items, { syncWorkers: 'none' })
+    let items = next.slice(start, start + limit)
+    if (isSummary) {
+      items = items.map(stripToListSummary)
+    }
+    if (!skipBridgeSync) {
+      await mergeSyncToBridge(items, { syncWorkers: 'none' })
+    }
     return { items, total: next.length }
   }
 
   let result = await fetchPageFromBackend({
     ...query,
+    view: view || undefined,
     ...normalizeListSort(query)
   })
-  if ((Number(query.page) || 1) === 1 && !query.group && !query.q) {
+  if (
+    (Number(query.page) || 1) === 1 &&
+    !query.group &&
+    !query.q &&
+    !isSummary
+  ) {
     result = await maybeMigrateLegacyEnvironments(result)
   }
-  await mergeSyncToBridge(result.items, { syncWorkers: 'none' })
+  if (!skipBridgeSync) {
+    await mergeSyncToBridge(result.items, { syncWorkers: 'none' })
+  }
   return result
+}
+
+/** 本地无 token 时把完整项压成列表摘要，避免 UI 误持久化 cookie */
+function stripToListSummary(item) {
+  if (!item || typeof item !== 'object') return item
+  const jddj =
+    (item.siteSnapshot && item.siteSnapshot.jddj) || {}
+  const subs = Array.isArray(jddj.subAccounts) ? jddj.subAccounts.slice(0, 5) : []
+  return {
+    id: item.id,
+    name: item.name,
+    group: item.group,
+    ownerId: item.ownerId,
+    tenantId: item.tenantId,
+    memberIds: item.memberIds,
+    members: item.members,
+    ownerUsername: item.ownerUsername,
+    ownerName: item.ownerName,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    autoJddj: !!item.autoJddj,
+    jddjAutoRefresh: !!item.jddjAutoRefresh,
+    homepage:
+      item.homepage && typeof item.homepage === 'object'
+        ? { mode: item.homepage.mode, value: item.homepage.value }
+        : item.homepage,
+    crxIds: Array.isArray(item.crxIds) ? item.crxIds : [],
+    proxy:
+      item.proxy && typeof item.proxy === 'object'
+        ? {
+            mode: item.proxy.mode,
+            protocol: item.proxy.protocol,
+            host: item.proxy.host,
+            port: item.proxy.port
+          }
+        : { mode: 0 },
+    siteSnapshot: {
+      jddj: {
+        shopId: jddj.shopId,
+        shopName: jddj.shopName,
+        businessStatus: jddj.businessStatus,
+        lastRefreshAt: jddj.lastRefreshAt,
+        sessionAlive: jddj.sessionAlive,
+        ok: jddj.ok,
+        error: jddj.error,
+        fetchedAt: jddj.fetchedAt,
+        accountName: jddj.accountName,
+        subAccountCount:
+          jddj.subAccountCount != null ? jddj.subAccountCount : subs.length,
+        subAccounts: subs.map(a => ({
+          loginName: a && a.loginName,
+          accountName: a && a.accountName,
+          orgCode: a && a.orgCode,
+          accountId: a && a.accountId,
+          phone: a && a.phone
+        })),
+        ruzhuOk: jddj.ruzhuOk
+      }
+    }
+  }
 }
 
 export async function getBrowserList() {

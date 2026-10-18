@@ -24,6 +24,7 @@ import RightPanel from '@/components/RightPanel'
 import { AppMain, Navbar, Settings, Sidebar, TagsView } from './components'
 import ResizeMixin from './mixin/ResizeHandler'
 import { mapState } from 'vuex'
+import { startJddjSchedule } from '@/utils/jddj-schedule-runner'
 
 export default {
   name: 'Layout',
@@ -52,6 +53,12 @@ export default {
         mobile: this.device === 'mobile'
       }
     }
+  },
+  mounted() {
+    // 挂机调度挂在布局层：离开浏览器列表页也不停止
+    startJddjSchedule().catch(err => {
+      console.warn('[layout] startJddjSchedule failed', err)
+    })
   },
   methods: {
     handleClickOutside() {

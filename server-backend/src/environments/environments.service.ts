@@ -15,7 +15,8 @@ import {
   fromBrowserItem,
   isEnvironmentAccessible,
   normalizeMemberIds,
-  toBrowserItem
+  toBrowserItem,
+  toBrowserItemSummary
 } from './environment.types'
 import {
   applyCreateAutoRefreshDefaults,
@@ -130,6 +131,8 @@ export class EnvironmentsService {
       sortOrder?: string
       shopId?: string
       ownerId?: string
+      /** summary = 列表摘要（无 cookie）；缺省完整 payload，兼容旧客户端 */
+      view?: string
     }
   ): Promise<{ items: BrowserEnvironmentItem[]; total: number }> {
     const page = Math.max(1, Number(query.page) || 1)
@@ -140,6 +143,7 @@ export class EnvironmentsService {
     const ownerIdQuery = query.ownerId != null ? String(query.ownerId).trim() : ''
     const sortBy = query.sortBy === 'createdAt' ? 'createdAt' : 'id'
     const sortOrder = query.sortOrder === 'desc' ? 'desc' : 'asc'
+    const summary = String(query.view || '').toLowerCase() === 'summary'
 
     const filter = {
       ...(this.isAdmin(user)
@@ -182,7 +186,7 @@ export class EnvironmentsService {
     )
 
     const items = records.map(record => {
-      const item = toBrowserItem(record)
+      const item = summary ? toBrowserItemSummary(record) : toBrowserItem(record)
       const owner = userMap.get(String(record.ownerId || ''))
       const memberIdList = [
         ...new Set([
@@ -208,6 +212,36 @@ export class EnvironmentsService {
     })
 
     return { items, total }
+  }
+
+  /**
+   * 批量判断门店 ID 是否在库内重复（count > 1）。一次 HTTP、轻量 count。
+   */
+  async listDuplicateShopIds(
+    user: UserRecord,
+    shopIds: string[]
+  ): Promise<{ duplicates: Record<string, boolean> }> {
+    const unique = [
+      ...new Set(
+        (shopIds || [])
+          .map(s => String(s || '').trim())
+          .filter(Boolean)
+      )
+    ].slice(0, 100)
+    const duplicates: Record<string, boolean> = {}
+    if (!unique.length) return { duplicates }
+
+    const baseFilter = this.isAdmin(user)
+      ? { tenantId: user.tenantId }
+      : { tenantId: user.tenantId, accessibleBy: user.id }
+
+    await Promise.all(
+      unique.map(async sid => {
+        const c = await this.envRepository.count({ ...baseFilter, shopId: sid })
+        if (c > 1) duplicates[sid] = true
+      })
+    )
+    return { duplicates }
   }
 
   /**

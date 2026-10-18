@@ -1,18 +1,19 @@
 # 模块 06 — 跨机密码 Vault
 
-> **状态：** 🟢 M1–M3 + 内置密码同步插件已落地  
+> **状态：** 🟢 M1–M3 + 内置密码同步插件（默认开；`VB_PASSWORD_SYNC_EXT=0` 可关）  
 > **相关：** [05-profile-cloud-sync](05-profile-cloud-sync.md)（Cookie/Storage zip；**不含** Login Data）  
-> **最后更新：** 2026-09-14
+> **最后更新：** 2026-09-15
 
 ## 1. 目标与边界
 
 **负责：**
 
-- 按环境存储「站点账号」（origin + username + password），供**跨机**填表
-- **主路径：** 内置 MV3 扩展 `extensions/password-sync`（登录提交时捕获 → 本机桥 → Vault；下次打开登录页自动填表）
+- **主路径：** 内置 MV3 扩展 `extensions/password-sync`（登录捕获 → 本机桥 → Vault；下次登录页自动填表）
 - 服务端：Master Key（MK）包裹 DEK，AES-GCM 加密整条 entries JSON
-- 客户端兜底：表单手填；同机可从 Chromium `Login Data`（Windows DPAPI）导出后上传
-- 会话无头任务：CDP Vault 填表兜底（普通窗口启动优先走插件，跳过 CDP）
+- 客户端兜底：插件内「录入账号」面板、Windows `Login Data` 导出（IPC）；插件未加载时 CDP Vault 填表
+- 启动前 `purgeExtensionPollution`：清洗 Workers 内扩展残留（修复曾加载插件后 CDP ECONNREFUSED 的脏环境）
+- 无扩展仍 ACCESS_VIOLATION / CDP 失败：自动备份 `Workers/{id}.corrupt-*`、重建目录并强制云端 pull 后再启一次
+- 会话无头任务：CDP Vault 填表
 
 **不负责 / 不做：**
 
@@ -29,9 +30,9 @@
 |------|------|----------|
 | Profile zip（05） | Cookies / Storage 等 | 已登录会话直接恢复 |
 | 表单 Cookie | 配置注入用 | 空本地会话时 CDP 注入 |
-| **Password Vault + 插件（本模块）** | 账号密码 | 无会话时填登录表单，用户手动登录 |
+| **Password Vault + 插件（本模块）** | 账号密码 | 无会话时填登录表，用户手动登录 |
 
-本地已有到家 `user` cookie（`isLocalProfileLoggedIn`）时，CDP 路径会跳过；插件仍可能在登录页尝试填表（若页面已有密码则跳过）。
+本地已有到家 `user` cookie（`isLocalProfileLoggedIn`）时，CDP Vault 填表会跳过；插件已加载时亦跳过 CDP 避免双填。
 
 ---
 
@@ -73,39 +74,46 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 ## 4. 前端、插件与启动行为
 
-### 4.1 内置密码同步插件（主路径）
+### 4.1 内置密码同步插件（主路径，默认开启）
 
 | 项 | 说明 |
 |----|------|
+| 开关 | **默认开启**；设 **`VB_PASSWORD_SYNC_EXT=0`** 关闭 |
 | 模板 | [`extensions/password-sync/`](../../extensions/password-sync/)（MV3） |
-| 本机桥 | [`server/lib/password-sync-bridge.js`](../../server/lib/password-sync-bridge.js) — 仅 `127.0.0.1`，代理 GET/PATCH Vault |
-| 环境扩展目录 | `Workers/{envId}/.password-sync-ext/`（启动时拷贝模板并写入 `config.json`：bridgeUrl / envId / sessionKey） |
-| 启动注入 | [`native-runtime.js`](../../server/lib/native-runtime.js) 普通 `launchBrowser` 合并进 `--load-extension`（含 `--disable-extensions-except`） |
-| 捕获 | content script：form submit / 登录按钮点击 → upsert |
-| 填表 | 页面出现密码框时 GET entries → 填用户名密码，**不点登录** |
+| 本机桥 | [`server/lib/password-sync-bridge.js`](../../server/lib/password-sync-bridge.js) — 仅 `127.0.0.1` |
+| 环境扩展目录 | `%LOCALAPPDATA%/VirtualBrowser/Extensions/builtin/password-sync/{envId}/`（**不在** Workers 内） |
+| 启动清洗 | `purgeExtensionPollution`：删 `Default/Extensions*` 等目录，清 Preferences/`Secure Preferences` 顶层 `extensions` |
+| 启动注入 | 仅 `--load-extension=`（**不用** `--disable-extensions-except`）；崩/CDP 失败则再 purge + **无扩展重试**，回退 CDP Vault |
+| 恢复后补加载 | 裸启 / 去 Cookie / 空目录成功后，再尝试 **仅 password-sync** 加载一次；失败则保留裸启（日志 `launch.ext.upgrade-*`） |
+| content scripts | `all_frames: true`（登录 iframe）；顶层提供「录入账号」面板 |
+| 捕获 / 填表 | content script：submit 上报；登录页自动填表，**不点登录**；右下角「录入账号」可手动写入 Vault |
+| 壳编辑页 | **不再**提供「站点账号」手填（改由插件录入） |
 
-流程：登录提交 → 扩展 → 本机桥（sessionKey）→ 云端 Vault；换机启动 → 扩展自动填表。
+### 4.2 录入与启动提示
 
-### 4.2 表单（兜底）
-
-- 可选字段 `passwordVault.username` / `passwordVault.password`
-- origin 默认取 `form.homepage.value`
-- `stripBrowserUiFields` 剔除 `passwordVault`，不进环境指纹
-- 创建/更新成功且已登录云端 → `patchPasswordVault`
-- 编辑打开 → `getPasswordVault` 回填匹配 homepage origin 的条目
-- 「从本机导出」→ IPC `exportLocalPasswords`（M3，需先关环境）
+- **主录入：** 指纹窗口插件「录入账号」面板 → 桥 `POST /vault/upsert`
+- **自动捕获：** 登录提交 / 点击登录按钮时上报
+- 壳侧启动成功 toast：插件已加载 / 已降级
+- `stripBrowserUiFields` 仍剔除遗留 `passwordVault` 字段，不进环境指纹
 
 ### 4.3 CDP 填表（兜底）
 
-- **普通启动且插件已加载：** 跳过 CDP Vault（`reason: password-sync-extension`）
-- **会话模式 / 插件未加载：** 若本地未登录 → GET Vault → `cdpEvaluateOn` 填常见选择器（含 `#loginname` / `#nloginpwd`）
+- **插件已加载：** 跳过 CDP（`reason: password-sync-extension`）
+- **插件未加载 / 降级无扩展 / 会话模式：** 若本地未登录 → GET Vault → `cdpEvaluateOn`
 - 503 / 网络错误只打日志，不抛
 
-### 4.4 本机导出（M3，兜底）
+### 4.4 本机导出（M3，可选 IPC）
 
 - 环境须已关闭；读 `Workers/{id}/Default/Login Data`（先 copy 再读）+ `Local State` DPAPI
 - 解密 `v10`/`v11`；匹配 homepage；可选自动 PATCH Vault
-- SQLite：优先 `server-backend/node_modules/better-sqlite3`
+- SQLite：优先 `server-backend/node_modules/better-sqlite3`（壳编辑页已不再暴露入口）
+
+### 4.5 验收（实机）
+
+1. 健康 Workers：启动日志 `passwordSyncExt: true` 且 `launchBrowser.done` 中 `passwordSyncExtLoaded: true`
+2. 页面右下角「录入账号」保存 → toast 成功；或登录提交自动上报
+3. 再开环境 → 自动填账号密码（仍需手动点登录）
+4. 故意脏环境：仍可裸启；`upgrade-failed` 后不整次失败
 
 ---
 
@@ -115,4 +123,5 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 - 静态落盘为 AES-GCM 密文；MK 丢失则无法解密（需重新录入或本机导出）
 - UI / native / 桥日志只记 `origin`、是否 filled、条目数量等，**不记密码**
 - 本机桥仅绑定 `127.0.0.1`，请求需带启动时下发的 `sessionKey`（与 envId 绑定）
+- 扩展目录禁止落在 `Workers/`（`password-sync-extension` 硬拒绝）
 - 同租户可访问该环境的用户可读 Vault 明文（与环境权限一致）— 勿把高敏环境随意共享成员

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VirtualBrowser Password Sync",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Capture login credentials and sync to cloud Password Vault; autofill on next visit.",
   "permissions": ["storage"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "<all_urls>"],

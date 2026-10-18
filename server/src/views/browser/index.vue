@@ -581,40 +581,6 @@
                       style="width: 424px; margin-left: 10px"
                     />
                   </el-form-item>
-                  <el-form-item :label="$t('browser.passwordVault.label')">
-                    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
-                      <el-input
-                        v-model="form.passwordVault.username"
-                        :placeholder="$t('browser.passwordVault.usernamePlaceholder')"
-                        style="width: 200px"
-                        clearable
-                      />
-                      <el-input
-                        v-model="form.passwordVault.password"
-                        type="password"
-                        show-password
-                        :placeholder="$t('browser.passwordVault.passwordPlaceholder')"
-                        style="width: 200px"
-                        clearable
-                      />
-                      <el-tooltip
-                        v-if="dialogStatus === 'update' && form.id"
-                        :content="$t('browser.passwordVault.exportLocalTip')"
-                        placement="top"
-                      >
-                        <el-button
-                          size="small"
-                          :loading="passwordVaultExportLoading"
-                          @click="exportLocalPasswordsToForm"
-                        >
-                          {{ $t('browser.passwordVault.exportLocal') }}
-                        </el-button>
-                      </el-tooltip>
-                    </div>
-                    <div style="margin-top: 4px; color: #909399; font-size: 12px; line-height: 1.4">
-                      {{ $t('browser.passwordVault.hint') }}
-                    </div>
-                  </el-form-item>
                 </div>
               </el-timeline-item>
               <el-timeline-item>
@@ -1181,7 +1147,6 @@
 <script>
 import {
   getBrowserListPage,
-  getBrowserList,
   getGlobalData,
   setGlobalData,
   getDefaultIpGeoApiLink,
@@ -1203,18 +1168,25 @@ import {
   syncProfileToCloud,
   syncProfileFromCloud,
   runJddjFetch,
-  ensureEnvInBridge,
-  exportLocalPasswords
+  ensureEnvInBridge
 } from '@/api/native'
 import {
   fetchEnvironments,
+  fetchEnvironment,
+  fetchEnvironmentSiteSnapshot,
+  fetchShopIdDuplicates,
   fetchMemberOptions,
-  updateEnvironmentMembers,
-  getPasswordVault,
-  patchPasswordVault
+  updateEnvironmentMembers
 } from '@/api/environment'
 import { fetchUserList } from '@/api/system-user'
 import { getToken } from '@/utils/auth'
+import {
+  startJddjSchedule,
+  stopJddjSchedule,
+  runJddjScheduleTick,
+  getJddjScheduleState,
+  subscribeJddjSchedule
+} from '@/utils/jddj-schedule-runner'
 import { parseShopIdFromCookies, mergeShopIdIntoSnapshot } from '@lib/jddj-shop-id'
 import { readExcelCookieRows, buildCookieExcelTemplateBuffer } from '@lib/excel-cookie-import'
 import { saveAs } from 'file-saver'
@@ -1402,7 +1374,7 @@ export default {
       },
       dialogFormVisible: false,
       formSubmitLoading: false,
-      passwordVaultExportLoading: false,
+      lastPasswordSyncExtByEnv: {},
       dialogVisible: false,
       dialogStatus: '',
       dialogCookieFormatVisible: false,
@@ -1419,7 +1391,6 @@ export default {
         proxy: {},
         cookie: {},
         homepage: {},
-        passwordVault: { username: '', password: '' },
         ua: {},
         'ua-full-version': {},
         'sec-ch-ua': {},
@@ -1777,20 +1748,27 @@ export default {
         }
       }
       updateRuningState().catch(() => {})
+      // 启动失败/异常崩溃时不要自动刷新店铺（会并发再启内核，并可能上传空 profile）
+      if (payload && (payload.abnormal || payload.duringLaunch)) {
+        return
+      }
       if (id) this.maybeRefreshJddjAfterBrowserExit(id)
     })
-    this._runStateTimer = setInterval(() => {
-      updateRuningState().catch(() => {})
-    }, 3000)
-    this.startJddjSchedule()
+    this._runStateVisibleMs = 3000
+    this._runStateHiddenMs = 15000
+    this.startRunStatePolling()
+    document.addEventListener('visibilitychange', this.onVisibilityChangeForRunState)
+    // 调度已在 Layout 启动；此处只同步 UI 下次刷新时间，并订阅结果回写当前页
+    this.syncJddjScheduleUiFromRunner()
+    this._unsubJddjSchedule = subscribeJddjSchedule(detail => {
+      this.onJddjScheduleEvent(detail)
+    })
   },
   beforeDestroy() {
     window.removeEventListener('resize', this.updateTableHeight)
-    if (this._runStateTimer) {
-      clearInterval(this._runStateTimer)
-      this._runStateTimer = null
-    }
-    this.stopJddjSchedule()
+    document.removeEventListener('visibilitychange', this.onVisibilityChangeForRunState)
+    this.stopRunStatePolling()
+    // 不在此 stopJddjSchedule：调度归属 Layout，离开列表页应继续挂机
     if (this._jddjExitRefreshTimers) {
       Object.keys(this._jddjExitRefreshTimers).forEach(id => {
         clearTimeout(this._jddjExitRefreshTimers[id])
@@ -1801,8 +1779,63 @@ export default {
       this._unsubBrowserExited()
       this._unsubBrowserExited = null
     }
+    if (typeof this._unsubJddjSchedule === 'function') {
+      this._unsubJddjSchedule()
+      this._unsubJddjSchedule = null
+    }
+    if (this._listBgTimer) {
+      clearTimeout(this._listBgTimer)
+      this._listBgTimer = null
+    }
+    if (this._listSyncTimer) {
+      clearTimeout(this._listSyncTimer)
+      this._listSyncTimer = null
+    }
+    if (this._syncStatusToken) {
+      this._syncStatusToken.cancelled = true
+    }
   },
   methods: {
+    startRunStatePolling() {
+      this.stopRunStatePolling()
+      const ms =
+        typeof document !== 'undefined' && document.hidden
+          ? this._runStateHiddenMs || 15000
+          : this._runStateVisibleMs || 3000
+      this._runStateTimer = setInterval(() => {
+        updateRuningState().catch(() => {})
+      }, ms)
+    },
+    stopRunStatePolling() {
+      if (this._runStateTimer) {
+        clearInterval(this._runStateTimer)
+        this._runStateTimer = null
+      }
+    },
+    onVisibilityChangeForRunState() {
+      this.startRunStatePolling()
+    },
+    syncJddjScheduleUiFromRunner() {
+      const st = getJddjScheduleState()
+      this.jddjScheduleIntervalMs = st.intervalMs || 30 * 60 * 1000
+      this.jddjScheduleNextAt = st.nextAt || null
+    },
+    onJddjScheduleEvent(detail) {
+      if (!detail) return
+      if (detail.event === 'started' || detail.event === 'tick-scheduled') {
+        this.jddjScheduleNextAt = detail.nextAt || null
+        if (detail.intervalMs) this.jddjScheduleIntervalMs = detail.intervalMs
+      }
+      if (detail.event === 'stopped') {
+        this.jddjScheduleNextAt = null
+      }
+      if (detail.event === 'env-refreshed' && detail.envId) {
+        const row = (this.list || []).find(r => String(r.id) === String(detail.envId))
+        if (row && detail.result) {
+          this.applyJddjResultToRow(row, detail.result)
+        }
+      }
+    },
     updateTableHeight() {
       // navbar ~52 + tags ~34 + toolbar ~56 + pagination ~56 + padding ~62
       const h = window.innerHeight - 260
@@ -1991,19 +2024,19 @@ export default {
       return !!(sid && this.duplicateShopIds && this.duplicateShopIds[sid])
     },
     async refreshDuplicateShopIdsForPage() {
-      const map = {}
       const ids = [...new Set((this.list || []).map(r => this.jddjShopId(r)).filter(Boolean))]
-      await Promise.all(
-        ids.map(async sid => {
-          try {
-            const envs = await this.findEnvsByShopId(sid)
-            if (envs.length > 1) map[sid] = true
-          } catch {
-            //
-          }
-        })
-      )
-      this.duplicateShopIds = map
+      if (!ids.length) {
+        this.duplicateShopIds = {}
+        return
+      }
+      try {
+        const res = await fetchShopIdDuplicates(ids)
+        const data = (res && res.data) || {}
+        this.duplicateShopIds = data.duplicates || {}
+      } catch (err) {
+        console.warn('[shopId] batch duplicate scan failed', err)
+        this.duplicateShopIds = {}
+      }
     },
     dedupeBatchShopIds(items) {
       const seen = new Set()
@@ -2192,10 +2225,28 @@ export default {
         d.getMinutes()
       )}`
     },
-    openJddjOrdersDrawer(row, tab = 'orders') {
+    async openJddjOrdersDrawer(row, tab = 'orders') {
       this.jddjDrawerRow = row
       this.jddjDrawerTab = tab === 'subAccounts' ? 'subAccounts' : 'orders'
       this.jddjDrawerVisible = true
+      // 摘要列表不含订单；打开抽屉时补拉 site-snapshot
+      if (!row || !row.id) return
+      const hasOrders = this.jddjOrdersList(row).length > 0
+      const hasSubs = this.jddjSubAccountsList(row).length > 0
+      if (hasOrders && (tab !== 'subAccounts' || hasSubs)) return
+      try {
+        const res = await fetchEnvironmentSiteSnapshot(String(row.id))
+        const snap = (res && res.data && res.data.siteSnapshot) || (res && res.data) || {}
+        const jddj = snap.jddj || (snap.siteSnapshot && snap.siteSnapshot.jddj)
+        if (jddj) {
+          this.applyJddjResultToRow(row, { jddj })
+          if (this.jddjDrawerRow && String(this.jddjDrawerRow.id) === String(row.id)) {
+            this.jddjDrawerRow = row
+          }
+        }
+      } catch (err) {
+        console.warn('[jddj] drawer site-snapshot fetch failed', err)
+      }
     },
     applyJddjResultToRow(row, result) {
       if (!row || !result) return
@@ -2325,7 +2376,12 @@ export default {
         await setGlobalData('jddjRefreshLeader', leader)
         this.GlobalData = { ...(this.GlobalData || {}), jddjRefreshLeader: leader }
         this.jddjRefreshLeader = leader
-        this.startJddjSchedule()
+        if (leader) {
+          await startJddjSchedule({ globalData: this.GlobalData })
+        } else {
+          stopJddjSchedule()
+        }
+        this.syncJddjScheduleUiFromRunner()
         this.appendNativeLog('INFO', 'jddj.schedule.leader', { leader })
       } catch (err) {
         this.jddjRefreshLeader = !leader
@@ -2333,83 +2389,16 @@ export default {
       }
     },
     startJddjSchedule() {
-      this.stopJddjSchedule()
-      if (!this.isAdmin) {
-        console.log('[jddj] schedule skipped: not admin')
-        this.appendNativeLog('INFO', 'jddj.schedule.skip', { reason: 'not-admin' })
-        return
-      }
-      if (!this.isJddjRefreshLeader()) {
-        console.log('[jddj] schedule skipped: this PC is not refresh leader')
-        this.appendNativeLog('INFO', 'jddj.schedule.skip', { reason: 'not-leader' })
-        return
-      }
-      const ms = Number((this.GlobalData && this.GlobalData.jddjScheduleMs) || 0) || 30 * 60 * 1000
-      this.jddjScheduleIntervalMs = ms
-      this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
-      this._jddjScheduleTimer = setInterval(() => {
-        this.jddjScheduleNextAt = new Date(Date.now() + ms).toISOString()
-        this.runJddjScheduleTick().catch(err => {
-          console.warn('[jddj] schedule tick error', err)
-          this.appendNativeLog('WARN', 'jddj.schedule.tick.error', {
-            error: err && err.message ? err.message : String(err)
-          })
-        })
-      }, ms)
-      this.appendNativeLog('INFO', 'jddj.schedule.start', {
-        intervalMs: ms,
-        nextExpectedAt: this.jddjScheduleNextAt
+      startJddjSchedule({ globalData: this.GlobalData }).then(() => {
+        this.syncJddjScheduleUiFromRunner()
       })
     },
     stopJddjSchedule() {
-      if (this._jddjScheduleTimer) {
-        clearInterval(this._jddjScheduleTimer)
-        this._jddjScheduleTimer = null
-      }
+      stopJddjSchedule()
+      this.jddjScheduleNextAt = null
     },
     async runJddjScheduleTick() {
-      if (!this.isAdmin || !this.isJddjRefreshLeader()) return
-      if (this._jddjScheduleRunning) return
-      this._jddjScheduleRunning = true
-      const startedAt = Date.now()
-      let ok = 0
-      let fail = 0
-      try {
-        let all = []
-        try {
-          all = await getBrowserList()
-        } catch {
-          all = this.list || []
-        }
-        const enabled = (all || []).filter(item => this.isJddjAutoEnabled(item))
-        const envIds = enabled.map(e => String(e.id))
-        const nextExpectedAt = this.jddjScheduleNextAt
-        this.appendNativeLog('INFO', 'jddj.schedule.tick', {
-          enabledCount: enabled.length,
-          envIds,
-          nextExpectedAt
-        })
-        for (const env of enabled) {
-          const row = (this.list || []).find(r => String(r.id) === String(env.id)) || env
-          if (row.jddjLoading) continue
-          try {
-            await this.handleRefreshJddj(row, { silent: true })
-            const snap = this.getJddjSnapshot(row)
-            if (snap && snap.ok === false) fail++
-            else ok++
-          } catch {
-            fail++
-          }
-        }
-      } finally {
-        this.appendNativeLog('INFO', 'jddj.schedule.tick.end', {
-          ok,
-          fail,
-          elapsedMs: Date.now() - startedAt,
-          nextExpectedAt: this.jddjScheduleNextAt
-        })
-        this._jddjScheduleRunning = false
-      }
+      return runJddjScheduleTick()
     },
     async refreshList() {
       await this.getList()
@@ -2427,7 +2416,9 @@ export default {
             q: title || undefined,
             ownerId: this.listQuery.ownerId || undefined,
             sortBy: this.listQuery.sortBy || 'id',
-            sortOrder: this.listQuery.sortOrder || 'asc'
+            sortOrder: this.listQuery.sortOrder || 'asc',
+            view: 'summary',
+            skipBridgeSync: true
           }),
           getGlobalData()
         ])
@@ -2438,6 +2429,8 @@ export default {
         this.jddjRefreshLeader = this.isAdmin && this.GlobalData.jddjRefreshLeader === true
         if (prevLeader !== this.isJddjRefreshLeader()) {
           this.startJddjSchedule()
+        } else {
+          this.syncJddjScheduleUiFromRunner()
         }
         this.list = scrubBrowserListUiFlags(result.items || [])
         this.listTotal = Number(result.total) || 0
@@ -2449,7 +2442,7 @@ export default {
             return
           }
         }
-        // 不阻塞首屏：legacy 字段迁移放到后台；sync 状态延迟加载
+        // 不阻塞首屏：运行态轻量刷新
         await updateRuningState()
       } catch (err) {
         console.error('[browser] getList failed:', err)
@@ -2471,23 +2464,27 @@ export default {
       if (this._syncStatusToken) {
         this._syncStatusToken.cancelled = true
       }
+      // 先做轻量查重；同步状态延后到首屏可交互之后，降低卡顿感
       this._listBgTimer = setTimeout(() => {
         this._listBgTimer = null
         this.processUpdateData().catch(err => {
           console.warn('[browser] processUpdateData background failed:', err)
         })
-        this.loadSyncStatuses()
         this.refreshDuplicateShopIdsForPage().catch(err => {
           console.warn('[shopId] duplicate page scan failed', err)
         })
-      }, 300)
+        this._listSyncTimer = setTimeout(() => {
+          this._listSyncTimer = null
+          this.loadSyncStatuses()
+        }, 800)
+      }, 200)
     },
     async loadSyncStatuses() {
       const token = { cancelled: false }
       this._syncStatusToken = token
       const rows = (this.list || []).slice()
       if (!rows.length) return
-      const concurrency = 3
+      const concurrency = 2
       let cursor = 0
       const worker = async () => {
         while (!token.cancelled) {
@@ -2736,10 +2733,6 @@ export default {
           mode: 1,
           value: 'https://store.jddj.com/'
         },
-        passwordVault: {
-          username: '',
-          password: ''
-        },
         autoJddj: true,
         jddjAutoRefresh: true,
         ua: {
@@ -2890,8 +2883,6 @@ export default {
             const ok = await this.confirmIfDuplicateShopId(this.form)
             if (!ok) return
             const created = await addBrowser(this.form, this.$t('browser.browser'))
-            const envId = created && (created.id != null ? created.id : this.form.id)
-            await this.syncPasswordVaultAfterSave(envId)
             await this.getList()
             this.dialogFormVisible = false
             this.$notify({
@@ -3173,7 +3164,12 @@ export default {
       const sid = String(shopId || '').trim()
       if (!sid) return []
       try {
-        const res = await fetchEnvironments({ page: 1, limit: 20, shopId: sid })
+        const res = await fetchEnvironments({
+          page: 1,
+          limit: 20,
+          shopId: sid,
+          view: 'summary'
+        })
         const data = res && res.data
         if (Array.isArray(data)) return data
         if (data && Array.isArray(data.items)) return data.items
@@ -3281,18 +3277,30 @@ export default {
         this.$message.error((err && err.message) || '更新成员失败')
       }
     },
-    handleUpdate(row) {
+    async handleUpdate(row) {
+      if (!row || row.id == null) return
       this.resetForm()
       this.loadCrxOptions()
       this.dialogStatus = 'update'
       this.dialogFormVisible = true
+      this.formSubmitLoading = true
+      let full = row
+      try {
+        // 列表为摘要（无 cookie）；编辑必须拉完整环境，避免保存冲掉 Cookie
+        const res = await fetchEnvironment(String(row.id))
+        if (res && res.data) full = res.data
+      } catch (err) {
+        this.$message.error('加载完整环境失败: ' + (err && err.message ? err.message : String(err)))
+        this.dialogFormVisible = false
+        this.formSubmitLoading = false
+        return
+      } finally {
+        this.formSubmitLoading = false
+      }
       this.$nextTick(() => {
-        this.form = Object.assign(this.form, row) // copy obj
+        this.form = Object.assign(this.form, full)
         currentOs = this.form.os || 'Win 11'
-        this.form.crxIds = (row.crxIds || []).map(String)
-        if (!this.form.passwordVault || typeof this.form.passwordVault !== 'object') {
-          this.$set(this.form, 'passwordVault', { username: '', password: '' })
-        }
+        this.form.crxIds = (full.crxIds || []).map(String)
         // 编辑回填：落盘 cookie.value → 表单 cookie.jsonStr
         if (!this.form.cookie || typeof this.form.cookie !== 'object') {
           this.form.cookie = { mode: 0, value: '', jsonStr: '' }
@@ -3309,7 +3317,6 @@ export default {
         }
         this.form.timestamp = new Date(this.form.timestamp)
         this.$refs['dataForm'].clearValidate()
-        this.loadPasswordVaultForEdit(row.id)
       })
     },
     onUpdateData() {
@@ -3322,7 +3329,6 @@ export default {
             tempData.timestamp = +new Date(tempData.timestamp)
             this.preProcessData(tempData)
             await updateBrowser(tempData)
-            await this.syncPasswordVaultAfterSave(tempData.id)
             await this.getList()
             this.dialogFormVisible = false
             this.$notify({
@@ -3346,91 +3352,6 @@ export default {
           this.showValidationError(result)
         }
       })
-    },
-    normalizeHomepageOrigin(homepage) {
-      const raw =
-        homepage && Number(homepage.mode) === 1 && homepage.value
-          ? String(homepage.value).trim()
-          : ''
-      if (!raw) return ''
-      try {
-        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
-        return u.origin
-      } catch {
-        return ''
-      }
-    },
-    async syncPasswordVaultAfterSave(envId) {
-      if (envId == null || envId === '') return
-      if (!getToken()) return
-      const pv = this.form.passwordVault || {}
-      const username = String(pv.username || '').trim()
-      const password = String(pv.password || '')
-      if (!username || !password) return
-      const origin = this.normalizeHomepageOrigin(this.form.homepage)
-      if (!origin) return
-      try {
-        await patchPasswordVault(String(envId), { origin, username, password })
-        this.$message.success(this.$t('browser.passwordVault.saveOk'))
-      } catch (err) {
-        console.warn('[passwordVault] sync failed', err && err.message ? err.message : err)
-        this.$message.warning(
-          this.$t('browser.passwordVault.saveFail') +
-            ': ' +
-            (err && err.message ? err.message : String(err))
-        )
-      }
-    },
-    async loadPasswordVaultForEdit(envId) {
-      if (envId == null || !getToken()) return
-      try {
-        const res = await getPasswordVault(String(envId))
-        const entries = (res && res.data && res.data.entries) || []
-        if (!Array.isArray(entries) || !entries.length) return
-        const origin = this.normalizeHomepageOrigin(this.form.homepage)
-        const match =
-          (origin && entries.find(e => e && e.origin === origin)) ||
-          entries.find(e => e && e.username) ||
-          null
-        if (!match) return
-        this.$set(this.form, 'passwordVault', {
-          username: String(match.username || ''),
-          password: String(match.password || '')
-        })
-      } catch (err) {
-        console.warn('[passwordVault] load failed', err && err.message ? err.message : err)
-      }
-    },
-    async exportLocalPasswordsToForm() {
-      if (!this.form.id) return
-      this.passwordVaultExportLoading = true
-      try {
-        const homepage =
-          this.form.homepage && this.form.homepage.value ? String(this.form.homepage.value) : ''
-        const ret = await exportLocalPasswords(this.form.id, {
-          homepage,
-          upload: !!getToken()
-        })
-        const entries = (ret && ret.entries) || []
-        if (!entries.length) {
-          this.$message.info(this.$t('browser.passwordVault.exportEmpty'))
-          return
-        }
-        const first = entries[0]
-        this.$set(this.form, 'passwordVault', {
-          username: String(first.username || ''),
-          password: String(first.password || '')
-        })
-        this.$message.success(this.$t('browser.passwordVault.exportOk'))
-      } catch (err) {
-        this.$message.error(
-          this.$t('browser.passwordVault.exportFail') +
-            ': ' +
-            (err && err.message ? err.message : String(err))
-        )
-      } finally {
-        this.passwordVaultExportLoading = false
-      }
     },
     handleDelete(row, index) {
       this.$confirm(this.$t('browser.delete_confirm').replace('${name}', row.name))
@@ -3493,6 +3414,21 @@ export default {
         this.$set(row, 'isRunning', true)
         if (ret && ret.debuggingPort) {
           this.$set(row, 'debuggingPort', ret.debuggingPort)
+        }
+        if (ret && typeof ret.passwordSyncExtLoaded === 'boolean') {
+          this.$set(this.lastPasswordSyncExtByEnv, id, ret.passwordSyncExtLoaded)
+          this.$set(row, 'passwordSyncExtLoaded', ret.passwordSyncExtLoaded)
+          if (ret.passwordSyncExtLoaded) {
+            this.$message.success({
+              message: this.$t('browser.passwordVault.launchPluginOk'),
+              duration: 2500
+            })
+          } else {
+            this.$message.warning({
+              message: this.$t('browser.passwordVault.launchPluginDegraded'),
+              duration: 4000
+            })
+          }
         }
         this._launchingIds.delete(id)
         await updateRuningState()
@@ -3728,7 +3664,7 @@ export default {
         existing.add(name)
       }
     },
-    onExport() {
+    async onExport() {
       if (this.selectedRows.length === 0) {
         this.$notify({
           title: '错误提示',
@@ -3738,9 +3674,23 @@ export default {
         })
         return
       }
+      // 列表为摘要，导出前按 id 拉完整环境（含 cookie）
+      const fullRows = []
+      try {
+        for (const row of this.selectedRows) {
+          const res = await fetchEnvironment(String(row.id))
+          if (res && res.data) fullRows.push(res.data)
+          else fullRows.push(row)
+        }
+      } catch (err) {
+        this.$message.error(
+          '导出失败（拉取完整环境）: ' + (err && err.message ? err.message : String(err))
+        )
+        return
+      }
       var currentDate = new Date().toISOString().replace(/[-:]/g, '')
       var fileName = 'xianfu_' + currentDate + '.json'
-      var blob = new Blob([JSON.stringify(this.selectedRows, null, 2)], {
+      var blob = new Blob([JSON.stringify(fullRows, null, 2)], {
         type: 'application/json;charset=utf-8'
       })
       saveAs(blob, fileName)

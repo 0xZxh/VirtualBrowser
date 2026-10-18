@@ -102,7 +102,7 @@ export default {
     cloudSyncRefresh: '刷新状态',
     cloudSyncVersion: '本地 v{local} / 云端 v{cloud}',
     cloudSyncHint:
-      '同步站点数据（Cookie/存储），不含指纹表单。跨机账号密码请用环境内「站点账号」云端 Vault，或启动后由内置密码同步插件在登录时自动上报；与 Chromium/Google 原厂密码同步无关。',
+      '同步站点数据（Cookie/存储），不含指纹表单。跨机账号密码请用内置密码同步插件（页面右下角「录入账号」或登录时自动上报）；与 Chromium/Google 原厂密码同步无关。',
     cloudSyncRunningBlock: '请先关闭该环境再同步',
     cloudSyncSuccess: '同步成功（Cookie/存储；不含指纹表单）',
     cloudSyncTimeout: '同步超时，可能因快照过大，请重试或清理本机 Cache 后重试',
@@ -130,7 +130,7 @@ export default {
     jddjSubAccountCount: '{count} 个子账号',
     jddjMaybeOffline: '掉线',
     jddjMaybeOfflineHint:
-      '店铺拉取失败、登录失效、账号设置探测失败，或超过 12 小时未成功刷新。首页无营业状态时会再访问账号设置确认是否在线。请检查到家 Cookie、自动刷新开关，并确认本机已开启「负责自动刷新」且保持列表页打开。与云同步状态无关。',
+      '店铺拉取失败、登录失效、账号设置探测失败，或超过 12 小时未成功刷新。首页无营业状态时会再访问账号设置确认是否在线。请检查到家 Cookie、自动刷新开关，并确认本机已开启「负责自动刷新」且保持客户端运行（可最小化）。与云同步状态无关。',
     jddjFetchFailedHint:
       '本次店铺信息拉取失败，常见原因是 Cookie 失效或未登录，请更新 Cookie 后重试。',
     jddjEmptyHint: '尚未成功拉取店铺信息，可点击「刷新店铺」或开启自动刷新。',
@@ -144,9 +144,9 @@ export default {
     jddjDuplicateShopId: '重复',
     lastRefresh: '最近刷新',
     cloudSyncNotJddjHint:
-      '云同步仅表示本机与云端 profile 版本，不能说明到家是否掉线；跨机账号请用内置密码同步插件或「站点账号」Vault。',
+      '云同步仅表示本机与云端 profile 版本，不能说明到家是否掉线；跨机账号请用内置密码同步插件（页面「录入账号」）。',
     jddjScheduleHint:
-      '行内开启自动刷新后，关闭该环境浏览器会立即刷新一次；定时约每 30 分钟还需保持管理端打开并开启「本机负责自动刷新」。Cookie 过期后最近刷新时间会停止更新。',
+      '行内开启自动刷新后，关闭该环境浏览器会立即刷新一次；定时约每 30 分钟需保持客户端运行（可最小化）并开启「本机负责自动刷新」。Cookie 过期后最近刷新时间会停止更新。',
     batchDeleteFast: '快速删除（不同步快照）',
     batchDeleteFull: '完整删除（同步快照）',
     importProgressTitle: '导入进度',
@@ -191,20 +191,8 @@ export default {
       copied: '已复制'
     },
     passwordVault: {
-      label: '站点账号',
-      username: '用户名',
-      password: '密码',
-      usernamePlaceholder: '兜底：登录用户名',
-      passwordPlaceholder: '兜底：登录密码（云端 Vault）',
-      hint: '推荐：启动环境后在页面登录，内置密码同步插件会自动上报到云端 Vault；换机再开时自动填表（需手动点登录）。此处手填/「从本机导出」仅为兜底。需后端配置 PASSWORD_VAULT_MASTER_KEY。',
-      exportLocal: '从本机导出',
-      exportLocalTip: '请先关闭该环境；仅 Windows；需浏览器曾保存过该站密码',
-      exportOk: '已从本机 Login Data 导出',
-      exportEmpty: '本机未找到匹配主页的已存密码',
-      exportFail: '本机导出失败',
-      saveOk: '站点账号已同步到 Vault',
-      saveFail: 'Vault 同步失败（不影响环境保存）',
-      loadFail: 'Vault 读取失败'
+      launchPluginOk: '已启动，密码同步插件已加载（页面右下角可「录入账号」）',
+      launchPluginDegraded: '已启动，但密码同步插件未加载（已降级）'
     },
     homepage: '启动主页',
     homepage_tips: '请输入主页URL',

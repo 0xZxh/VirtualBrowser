@@ -303,7 +303,8 @@ New-Item -ItemType Directory -Path $serverLibDest -Force | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "server\lib\*") -Destination $serverLibDest -Recurse -Force
 Copy-Item -Path (Join-Path $repoRoot "config\chrome-bin.paths.json") -Destination (Join-Path $stagingRoot "config\chrome-bin.paths.json") -Force
 
-# 内置密码同步扩展模板（native-runtime 从 repoRoot/extensions/password-sync 拷到 Workers）
+# 内置密码同步扩展模板（native-runtime 从 repoRoot/extensions/password-sync
+# 拷到 %LOCALAPPDATA%/VirtualBrowser/Extensions/builtin/password-sync/{envId}，禁止进 Workers）
 $extSrc = Join-Path $repoRoot "extensions\password-sync"
 $extDest = Join-Path $stagingRoot "extensions\password-sync"
 if (Test-Path $extSrc) {

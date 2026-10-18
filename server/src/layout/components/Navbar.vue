@@ -10,6 +10,9 @@
     <breadcrumb id="breadcrumb-container" class="breadcrumb-container" />
 
     <div class="right-menu">
+      <span class="app-version" :title="'客户端版本 ' + productVersionLabel">
+        {{ productVersionLabel }}
+      </span>
       <template v-if="device !== 'mobile'">
         <search id="header-search" class="right-menu-item" />
 
@@ -103,11 +106,27 @@ export default {
       backendLogVisible: false,
       backendLogLoading: false,
       backendLogPath: '',
-      backendLogContent: ''
+      backendLogContent: '',
+      productVersion: ''
     }
   },
   computed: {
-    ...mapGetters(['sidebar', 'avatar', 'device', 'name'])
+    ...mapGetters(['sidebar', 'avatar', 'device', 'name']),
+    productVersionLabel() {
+      const v = (this.productVersion || 'dev').replace(/^v/i, '')
+      return v === 'dev' ? 'dev' : `v${v}`
+    }
+  },
+  created() {
+    try {
+      if (window.vbDesktop && typeof window.vbDesktop.getProductVersion === 'function') {
+        this.productVersion = window.vbDesktop.getProductVersion() || 'dev'
+      } else {
+        this.productVersion = 'dev'
+      }
+    } catch {
+      this.productVersion = 'dev'
+    }
   },
   methods: {
     toggleSideBar() {
@@ -221,6 +240,21 @@ export default {
   .errLog-container {
     display: inline-block;
     vertical-align: top;
+  }
+
+  .app-version {
+    display: inline-flex;
+    align-items: center;
+    margin-right: 8px;
+    padding: 0 8px;
+    height: 28px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #64748b;
+    background: #f1f5f9;
+    border-radius: 6px;
+    user-select: text;
+    white-space: nowrap;
   }
 
   .right-menu {

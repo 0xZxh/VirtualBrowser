@@ -674,13 +674,14 @@ async function runSessionJob(runtime, envId, req, options = {}) {
     if (killTimer) clearTimeout(killTimer)
     try {
       await runtime.stopBrowser(id, req, {
-        skipProfileUpload: !!(upload && upload.ok)
+        // 已成功上传则跳过；启动/会话失败也跳过，避免把空 Workers 污染云端
+        skipProfileUpload: !!(upload && upload.ok) || !!runError
       })
       logNative('jddj.stop', {
         runId,
         envId: id,
         ok: true,
-        skipProfileUpload: !!(upload && upload.ok)
+        skipProfileUpload: !!(upload && upload.ok) || !!runError
       })
     } catch (err) {
       warnNative('jddj.stop', {
