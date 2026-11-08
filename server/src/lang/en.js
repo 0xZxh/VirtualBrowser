@@ -132,7 +132,10 @@ export default {
     jddjSubAccountCount: '{count} sub-accounts',
     jddjMaybeOffline: 'Offline',
     jddjMaybeOfflineHint:
-      'Store fetch failed, login expired, account-setting probe failed, or no successful refresh for over 12 hours. When homepage has no business status, account settings is checked for a live session. Check JDDJ cookies, auto-refresh switch, refresh leader, and keep the client running (minimized is OK). Unrelated to cloud sync status.',
+      'JDDJ session probe failed or login expired. Check cookies or click Refresh store. Cloud sync OK does not mean JDDJ is online; being able to launch the browser does not prove the store session is still valid.',
+    jddjNeedsRefresh: 'Needs refresh',
+    jddjNeedsRefreshHint:
+      'Auto-refresh is on, but no successful store refresh for over 12 hours. Turn on refresh leader and keep the client running, or refresh manually. This does not mean the session is definitely offline.',
     jddjFetchFailedHint:
       'Store fetch failed this run — often expired cookies. Update cookies and retry.',
     jddjEmptyHint: 'No store data yet. Click Refresh store or enable auto refresh.',

@@ -170,6 +170,11 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
       if (filter.group && !matchesGroupFilter(row.group, filter.group)) return false
       const rowShopId = extractJddjShopId(row.payload || {})
       if (shopIdFilter && rowShopId !== shopIdFilter) return false
+      if (filter.beforeId != null && String(filter.beforeId).trim() !== '') {
+        const before = Number(filter.beforeId)
+        const idn = parseInt(String(row.envId), 10)
+        if (!(Number.isFinite(before) && Number.isFinite(idn) && idn < before)) return false
+      }
       if (q) {
         const name = String(row.name || '').toLowerCase()
         const envId = String(row.envId || '').toLowerCase()

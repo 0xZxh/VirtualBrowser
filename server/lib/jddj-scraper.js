@@ -468,10 +468,10 @@ function buildAccountSettingEvalScript() {
 /**
  * 首页无营业状态时，访问账号设置页读取「账号」确认会话是否在线。
  */
-async function probeAccountSetting(port, logCtx = {}) {
+async function probeAccountSetting(port, logCtx = {}, targetId = null) {
   const url = selectors.ACCOUNT_SETTING_URL
   const navAt = Date.now()
-  await cdpNavigate.navigateToUrl(port, url, 20000)
+  await cdpNavigate.navigateToUrl(port, url, 20000, { targetId })
   await new Promise(r => setTimeout(r, 1500))
   logNative('jddj.scrape.accountSetting.navigate', {
     runId: logCtx.runId || null,
@@ -481,7 +481,8 @@ async function probeAccountSetting(port, logCtx = {}) {
   })
   const dom = await cdpNavigate.cdpEvaluateOn(port, buildAccountSettingEvalScript(), {
     preferUrlRe: /store\.jddj\.com|jddj\.com/i,
-    timeoutMs: 15000
+    timeoutMs: 15000,
+    targetId
   })
   logNative('jddj.scrape.accountSetting.dom', {
     runId: logCtx.runId || null,
@@ -501,6 +502,7 @@ async function scrapeJddj(port, options = {}) {
   const entryUrl = String(options.entryUrl || selectors.DEFAULT_ENTRY_URL).trim()
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 14000
   const logCtx = options.logContext && typeof options.logContext === 'object' ? options.logContext : {}
+  const targetId = options.targetId || null
   const fetchedAt = new Date().toISOString()
   const merged = {
     shopName: null,
@@ -513,7 +515,7 @@ async function scrapeJddj(port, options = {}) {
   try {
     await cdpNavigate.waitForCdpReady(port, 15000)
     const navAt = Date.now()
-    await cdpNavigate.navigateToUrl(port, entryUrl, 20000)
+    await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
     await new Promise(r => setTimeout(r, 1500))
     logNative('jddj.scrape.navigate', {
       runId: logCtx.runId || null,
@@ -531,7 +533,8 @@ async function scrapeJddj(port, options = {}) {
         navigateUrl: entryUrl,
         collectMs,
         preferUrlRe: /jddj\.com/i,
-        maxBodies: 40
+        maxBodies: 40,
+        targetId
       })
       logNative('jddj.scrape.network', {
         runId: logCtx.runId || null,
@@ -570,7 +573,8 @@ async function scrapeJddj(port, options = {}) {
     try {
       dom = await cdpNavigate.cdpEvaluateOn(port, buildDomEvalScript(), {
         preferUrlRe: /jddj\.com/i,
-        timeoutMs: 15000
+        timeoutMs: 15000,
+        targetId
       })
       logNative('jddj.scrape.dom', {
         runId: logCtx.runId || null,
@@ -683,7 +687,7 @@ async function scrapeJddj(port, options = {}) {
     } else {
       // 首页无营业状态：账号设置页二次探活
       try {
-        const acct = await probeAccountSetting(port, logCtx)
+        const acct = await probeAccountSetting(port, logCtx, targetId)
         sessionProbe = 'accountSetting'
         if (acct && acct.looksLogin && !acct.accountName) {
           sessionAlive = false

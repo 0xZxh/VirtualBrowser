@@ -130,7 +130,10 @@ export default {
     jddjSubAccountCount: '{count} 个子账号',
     jddjMaybeOffline: '掉线',
     jddjMaybeOfflineHint:
-      '店铺拉取失败、登录失效、账号设置探测失败，或超过 12 小时未成功刷新。首页无营业状态时会再访问账号设置确认是否在线。请检查到家 Cookie、自动刷新开关，并确认本机已开启「负责自动刷新」且保持客户端运行（可最小化）。与云同步状态无关。',
+      '到家会话探测失败或登录失效。请检查 Cookie，或点击「刷新店铺」重新探测。云同步正常不代表到家在线；能启动浏览器也不等于后台会话仍有效。',
+    jddjNeedsRefresh: '待刷新',
+    jddjNeedsRefreshHint:
+      '已开启自动刷新，但超过 12 小时未成功刷新店铺信息。请打开右上角「本机负责自动刷新」并保持客户端运行；也可手动点「刷新店铺」。这不表示一定已掉线。',
     jddjFetchFailedHint:
       '本次店铺信息拉取失败，常见原因是 Cookie 失效或未登录，请更新 Cookie 后重试。',
     jddjEmptyHint: '尚未成功拉取店铺信息，可点击「刷新店铺」或开启自动刷新。',

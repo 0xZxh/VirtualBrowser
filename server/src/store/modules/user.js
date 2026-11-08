@@ -69,6 +69,11 @@ const actions = {
           }
 
           commit('SET_ROLES', roles)
+          try {
+            localStorage.setItem('vb_user_roles', JSON.stringify(roles || []))
+          } catch (_) {
+            // ignore
+          }
           commit('SET_USER_ID', id || '')
           commit('SET_NAME', name || username || '')
           commit('SET_AVATAR', avatar || '')
@@ -88,6 +93,11 @@ const actions = {
         .then(async () => {
           commit('SET_TOKEN', '')
           commit('SET_ROLES', [])
+          try {
+            localStorage.removeItem('vb_user_roles')
+          } catch (_) {
+            // ignore
+          }
           commit('SET_USER_ID', '')
           removeToken()
           resetRouter()

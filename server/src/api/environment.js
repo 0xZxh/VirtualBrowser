@@ -1,10 +1,11 @@
 import request from '@/utils/request'
 
-export function fetchEnvironments(params = {}) {
+export function fetchEnvironments(params = {}, extra = {}) {
   return request({
     url: '/api/environments',
     method: 'get',
-    params
+    params,
+    timeout: extra.timeout
   })
 }
 

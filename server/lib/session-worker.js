@@ -42,12 +42,13 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data), 'utf8')
 }
 
+const JOB_HARD_TIMEOUT_MS = 150000
+
 function pump() {
   while (active < MAX_CONCURRENT && queue.length) {
     const job = queue.shift()
     active += 1
-    Promise.resolve()
-      .then(() => job.run())
+    withTimeout(Promise.resolve().then(() => job.run()), JOB_HARD_TIMEOUT_MS, 'session-worker job')
       .then(job.resolve, job.reject)
       .finally(() => {
         active -= 1
@@ -335,6 +336,9 @@ async function persistSiteSnapshot(envId, jddj, token) {
  */
 async function runSessionJob(runtime, envId, req, options = {}) {
   const id = String(envId)
+  const startedAt = Date.now()
+  const runId = `jddj-${id}-${startedAt}`
+  const token = getCloudToken(req)
   const sessionTimeoutMs =
     options.sessionTimeoutMs != null
       ? Number(options.sessionTimeoutMs)
@@ -342,6 +346,19 @@ async function runSessionJob(runtime, envId, req, options = {}) {
   const pullTimeoutMs =
     options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : DEFAULT_PULL_TIMEOUT_MS
   const scrape = !!options.scrape
+
+  // 若该环境正在手动启动过程中，等待其启动完毕再决定走运行态抓取，避免并发互杀进程
+  if (typeof runtime.isLaunchInProgress === 'function' && runtime.isLaunchInProgress(id)) {
+    const waitUntil = Date.now() + 22000
+    while (runtime.isLaunchInProgress(id) && Date.now() < waitUntil) {
+      await new Promise(r => setTimeout(r, 400))
+    }
+  }
+
+  if (typeof runtime.ensureEnvInListFile === 'function') {
+    await runtime.ensureEnvInListFile(id, req).catch(() => {})
+  }
+
   let entryUrl = options.entryUrl != null ? String(options.entryUrl).trim() : ''
   if (!entryUrl) {
     try {
@@ -357,9 +374,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       entryUrl = jddjSelectors.DEFAULT_ENTRY_URL
     }
   }
-  const token = getCloudToken(req)
-  const startedAt = Date.now()
-  const runId = `jddj-${id}-${startedAt}`
+
   const prevCtx = activeRunContext
   activeRunContext = { runId, envId: id }
 
@@ -378,7 +393,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
   const runningIds = runtime.getRunningIds()
   if (runningIds.includes(id)) {
     activeRunContext = prevCtx
-    throw new Error(`环境 ${id} 已在运行，请先关闭后再跑会话任务`)
+    return runInFlightSessionJob(runtime, envId, req, options)
   }
 
   // 1) 云端较新则 pull（超时 fail-soft）
@@ -413,6 +428,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
   let jddj = null
   let runError = null
   let port = null
+  let stoppedEarly = false
 
   try {
     // 2) 启动（最小化 / headless 降级；跳过默认 startup 导航）
@@ -602,7 +618,31 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       }
     }
 
-    // 6) 打包并上传（仅到家已登录：Cookie 含 user）
+    // 6) 先关闭后台会话浏览器以释放 Default/Network/Cookies 文件锁（修复 EBUSY），再打包上传
+    if (killTimer) {
+      clearTimeout(killTimer)
+      killTimer = null
+    }
+    try {
+      await runtime.stopBrowser(id, req, { skipProfileUpload: true })
+      stoppedEarly = true
+      logNative('jddj.stop', {
+        runId,
+        envId: id,
+        ok: true,
+        phase: 'before-pack',
+        skipProfileUpload: true
+      })
+      await new Promise(r => setTimeout(r, 400))
+    } catch (stopErr) {
+      warnNative('jddj.stop', {
+        runId,
+        envId: id,
+        phase: 'before-pack',
+        error: stopErr && stopErr.message ? stopErr.message : String(stopErr)
+      })
+    }
+
     try {
       const workerDir = path.join(getWorkersRoot(), id)
       const outDir = profileSync.getSnapshotsDir(id)
@@ -672,23 +712,25 @@ async function runSessionJob(runtime, envId, req, options = {}) {
     throw err
   } finally {
     if (killTimer) clearTimeout(killTimer)
-    try {
-      await runtime.stopBrowser(id, req, {
-        // 已成功上传则跳过；启动/会话失败也跳过，避免把空 Workers 污染云端
-        skipProfileUpload: !!(upload && upload.ok) || !!runError
-      })
-      logNative('jddj.stop', {
-        runId,
-        envId: id,
-        ok: true,
-        skipProfileUpload: !!(upload && upload.ok) || !!runError
-      })
-    } catch (err) {
-      warnNative('jddj.stop', {
-        runId,
-        envId: id,
-        error: err.message
-      })
+    if (!stoppedEarly) {
+      try {
+        await runtime.stopBrowser(id, req, {
+          // 已成功上传则跳过；启动/会话失败也跳过，避免把空 Workers 污染云端
+          skipProfileUpload: !!(upload && upload.ok) || !!runError
+        })
+        logNative('jddj.stop', {
+          runId,
+          envId: id,
+          ok: true,
+          skipProfileUpload: !!(upload && upload.ok) || !!runError
+        })
+      } catch (err) {
+        warnNative('jddj.stop', {
+          runId,
+          envId: id,
+          error: err.message
+        })
+      }
     }
     logNative('jddj.run.end', {
       runId,
@@ -703,6 +745,260 @@ async function runSessionJob(runtime, envId, req, options = {}) {
     })
     // 给 exit handler 一点时间做 auto-pack（若尚未上传）
     await new Promise(r => setTimeout(r, 300))
+    activeRunContext = prevCtx
+  }
+}
+
+/**
+ * 运行态后台标签页无感刷新模式：当某个店铺的指纹浏览器窗口已在桌面打开时，
+ * 通过 CDP Target.createTarget({ background: true }) 创建独立的后台临时标签页，
+ * 完整执行页面导航 + sff.jddj.com 网络包拦截 + DOM 解析 + Cookie 同步，并在结束后关闭临时标签页。
+ * 既不抢占用户焦点、不跳走用户当前页面，又能真实续期 Cookie 并更新列表状态与订单。
+ */
+async function runInFlightSessionJob(runtime, envId, req, options = {}) {
+  const id = String(envId)
+  const startedAt = Date.now()
+  const runId = `jddj-live-${id}-${startedAt}`
+  const token = getCloudToken(req)
+  const scrape = !!options.scrape
+
+  if (typeof runtime.ensureEnvInListFile === 'function') {
+    await runtime.ensureEnvInListFile(id, req).catch(() => {})
+  }
+
+  let entryUrl = options.entryUrl != null ? String(options.entryUrl).trim() : ''
+  if (!entryUrl) {
+    try {
+      const item = runtime.refreshWorkerVirtualDat(id)
+      entryUrl = resolveJddjEntryUrl(item)
+    } catch (_) {
+      entryUrl = jddjSelectors.DEFAULT_ENTRY_URL
+    }
+  }
+
+  const prevCtx = activeRunContext
+  activeRunContext = { runId, envId: id }
+
+  const port = runtime.getEnvDebugPort(id)
+  logNative('jddj.run.live.start', {
+    runId,
+    envId: id,
+    scrape,
+    entryUrl,
+    debuggingPort: port,
+    hasToken: !!token,
+    trigger: options.trigger || 'jddj-live-fetch'
+  })
+
+  if (!port) {
+    activeRunContext = prevCtx
+    throw new Error(`环境 ${id} 正在运行但未找到可用调试端口`)
+  }
+
+  let cookiesResult = { cookieCount: 0, loggedIn: false, cloudPut: null }
+  let jddj = null
+  let runError = null
+  let tempTabId = null
+
+  try {
+    await cdpNavigate.waitForCdpReady(port, 10000)
+
+    // 1) 创建独立后台标签页用于完整加载与拦截 XHR，不干扰用户正在查看的标签页
+    const newTab = await cdpNavigate.openNewTab(port, 'about:blank', { background: true }).catch(() => null)
+    tempTabId = (newTab && (newTab.targetId || newTab.id)) || null
+
+    if (tempTabId) {
+      await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId: tempTabId }).catch(() => {})
+      await new Promise(r => setTimeout(r, 1500))
+    }
+
+    // 2) Cookie 同步写回本地与云端
+    let cookies = []
+    try {
+      const synced = await syncCookiesFromCdp(id, port, token, { timeoutMs: 12000 })
+      cookiesResult = {
+        cookieCount: synced.cookieCount,
+        loggedIn: !!synced.loggedIn,
+        cloudPut: synced.cloudPut || null
+      }
+      cookies = synced.cookies || []
+      logNative('jddj.cookie.sync.live', {
+        runId,
+        envId: id,
+        cookieCount: synced.cookieCount,
+        loggedIn: !!synced.loggedIn,
+        domains: topCookieDomains(cookies),
+        backendPut: synced.cloudPut || null
+      })
+    } catch (err) {
+      warnNative('jddj.cookie.sync.live', {
+        runId,
+        envId: id,
+        error: (err && err.message) || String(err)
+      })
+    }
+
+    // 3) 在后台临时标签页中执行完整抓取（含 sff.jddj.com XHR 拦截与 DOM 解析）
+    if (scrape) {
+      jddj = await jddjScraper.scrapeJddj(port, {
+        entryUrl,
+        targetId: tempTabId,
+        collectMs: options.collectMs || 10000,
+        logContext: { runId, envId: id }
+      })
+
+      let cookieFallbackAttempted = false
+      if (jddj && !jddj.shopId && cookies.length) {
+        cookieFallbackAttempted = true
+        const found = parseShopIdFromCookies(cookies)
+        if (found.shopId) {
+          jddj = {
+            ...jddj,
+            shopId: found.shopId,
+            shopIdSource: found.shopIdSource || 'cookie'
+          }
+        }
+      }
+
+      if (
+        isStoreJddjEntryUrl(entryUrl) &&
+        cookiesResult.loggedIn &&
+        jddj &&
+        jddj.ok &&
+        tempTabId
+      ) {
+        try {
+          const ruzhu = await jddjRuzhuScraper.scrapeJddjRuzhu(port, {
+            entryUrl: ruzhuSelectors.DEFAULT_RUZHU_URL,
+            targetId: tempTabId,
+            collectMs: options.ruzhuCollectMs || 8000,
+            logContext: { runId, envId: id }
+          })
+          if (ruzhu && typeof ruzhu === 'object') {
+            jddj = {
+              ...jddj,
+              subAccounts: ruzhu.ruzhuOk
+                ? ruzhu.subAccounts || []
+                : jddj.subAccounts || [],
+              subAccountCount: ruzhu.ruzhuOk
+                ? ruzhu.subAccountCount != null
+                  ? ruzhu.subAccountCount
+                  : (ruzhu.subAccounts && ruzhu.subAccounts.length) || 0
+                : jddj.subAccountCount != null
+                  ? jddj.subAccountCount
+                  : (jddj.subAccounts && jddj.subAccounts.length) || 0,
+              ruzhuOk: !!ruzhu.ruzhuOk,
+              ruzhuError: ruzhu.ruzhuError || null,
+              ruzhuFetchedAt: ruzhu.ruzhuFetchedAt || null
+            }
+          }
+        } catch (err) {
+          warnNative('jddj.ruzhu.scrape.live', {
+            runId,
+            envId: id,
+            error: (err && err.message) || String(err)
+          })
+        }
+      }
+
+      if (jddj && jddj.ok) {
+        const statusKnown =
+          !!jddj.businessStatus && jddj.businessStatus !== '未知'
+        const sessionOk = jddj.sessionAlive === true
+        if (statusKnown || sessionOk) {
+          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
+        }
+      }
+
+      try {
+        await persistSiteSnapshot(id, jddj, token)
+        logNative('jddj.api.site-snapshot.live', {
+          runId,
+          envId: id,
+          ok: !!token,
+          subAccountCount: (jddj && jddj.subAccountCount) || 0,
+          lastRefreshAt: (jddj && jddj.lastRefreshAt) || null
+        })
+      } catch (err) {
+        warnNative('jddj.api.site-snapshot.live', {
+          runId,
+          envId: id,
+          error: err.message
+        })
+        if (jddj && typeof jddj === 'object') {
+          jddj = { ...jddj, persistError: err.message }
+        }
+      }
+    }
+
+    // 4) 对桌面已打开的可见门店标签页做空闲保活：若用户超过 3 分钟未操作且不在登录/编辑态，自动软刷新保持桌面页面常新
+    try {
+      const targets = await cdpNavigate.listTargets(port).catch(() => [])
+      const mainTab = targets.find(
+        t =>
+          t.type === 'page' &&
+          String(t.id) !== String(tempTabId || '') &&
+          /store\.jddj\.com/i.test(String(t.url || '')) &&
+          !/login| passport/i.test(String(t.url || ''))
+      )
+      if (mainTab && mainTab.id) {
+        await cdpNavigate.cdpEvaluateOn(
+          port,
+          `(function(){
+            try {
+              if (!window.__vbIdleTrackerInstalled) {
+                window.__vbIdleTrackerInstalled = true;
+                window.__vbLastInputAt = Date.now();
+                var upd = function(){ window.__vbLastInputAt = Date.now(); };
+                window.addEventListener('mousemove', upd, { passive: true });
+                window.addEventListener('keydown', upd, { passive: true });
+                window.addEventListener('mousedown', upd, { passive: true });
+              }
+              var idleMs = Date.now() - (window.__vbLastInputAt || 0);
+              var activeEl = document.activeElement;
+              var isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
+              if (idleMs > 180000 && !isTyping) {
+                window.__vbLastInputAt = Date.now();
+                location.reload();
+              }
+            } catch (e) {}
+          })()`,
+          { targetId: mainTab.id, timeoutMs: 5000 }
+        ).catch(() => {})
+      }
+    } catch (_) {}
+
+    return {
+      ok: true,
+      runId,
+      envId: id,
+      live: true,
+      scrape,
+      cookieCount: cookiesResult.cookieCount,
+      jddj,
+      elapsedMs: Date.now() - startedAt,
+      debuggingPort: port
+    }
+  } catch (err) {
+    runError = (err && err.message) || String(err)
+    warnNative('session-worker.live failed', {
+      runId,
+      envId: id,
+      error: runError
+    })
+    throw err
+  } finally {
+    if (tempTabId) {
+      await cdpNavigate.closeTab(port, tempTabId).catch(() => {})
+    }
+    logNative('jddj.run.live.end', {
+      runId,
+      envId: id,
+      ok: !runError,
+      error: runError,
+      totalMs: Date.now() - startedAt,
+      shopId: (jddj && jddj.shopId) || null
+    })
     activeRunContext = prevCtx
   }
 }

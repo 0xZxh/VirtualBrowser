@@ -133,6 +133,8 @@ export class EnvironmentsService {
       ownerId?: string
       /** summary = 列表摘要（无 cookie）；缺省完整 payload，兼容旧客户端 */
       view?: string
+      /** 只返回数字 id 小于该值的环境；旧客户端不传 */
+      beforeId?: string
     }
   ): Promise<{ items: BrowserEnvironmentItem[]; total: number }> {
     const page = Math.max(1, Number(query.page) || 1)
@@ -144,6 +146,7 @@ export class EnvironmentsService {
     const sortBy = query.sortBy === 'createdAt' ? 'createdAt' : 'id'
     const sortOrder = query.sortOrder === 'desc' ? 'desc' : 'asc'
     const summary = String(query.view || '').toLowerCase() === 'summary'
+    const beforeId = query.beforeId != null ? String(query.beforeId).trim() : ''
 
     const filter = {
       ...(this.isAdmin(user)
@@ -154,7 +157,8 @@ export class EnvironmentsService {
         : { tenantId: user.tenantId, accessibleBy: user.id }),
       ...(group ? { group } : {}),
       ...(q ? { q } : {}),
-      ...(shopId ? { shopId } : {})
+      ...(shopId ? { shopId } : {}),
+      ...(beforeId ? { beforeId } : {})
     }
 
     const [records, total] = await Promise.all([

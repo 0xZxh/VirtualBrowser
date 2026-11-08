@@ -63,6 +63,10 @@ function setBrowserExitListener(fn) {
 /** @type {Set<string>} */
 const launchInProgress = new Set()
 
+function isLaunchInProgress(envId) {
+  return launchInProgress.has(String(envId))
+}
+
 /** 拒绝上传过小的 profile zip，避免污染云端（曾上传 22 字节空包） */
 const MIN_PROFILE_UPLOAD_BYTES = 2048
 
@@ -237,12 +241,70 @@ function syncWorkerProfilesByIds(data, ids) {
   syncWorkerProfiles({ users })
 }
 
+/**
+ * 确保本地 browser-list.json 存在该环境的完整配置；
+ * 若因摘要分页 (skipBridgeSync) 或 localStorage 满额导致本地缺失，直接从云端拉取并合并落盘。
+ */
+async function ensureEnvInListFile(envId, req) {
+  const id = String(envId)
+  const data = readJson(listFile, { users: [] })
+  const users = Array.isArray(data && data.users) ? data.users : []
+  const existing = users.find(u => u && String(u.id) === id)
+  if (existing && existing.cookie != null && existing.ua != null) {
+    return existing
+  }
+  const token = getCloudToken(req)
+  if (!token) {
+    return existing || null
+  }
+  try {
+    const base = cloudSync.getCloudApiBase()
+    const res = await fetch(`${base}/api/environments/${encodeURIComponent(id)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json'
+      }
+    })
+    if (!res.ok) return existing || null
+    const body = await res.json().catch(() => null)
+    const item = (body && body.data) || body
+    if (!item || item.id == null) return existing || null
+    const safe = sanitizeEnvItemCookies(item)
+    const latestData = readJson(listFile, { users: [] })
+    const latestUsers = Array.isArray(latestData && latestData.users) ? latestData.users : []
+    const idx = latestUsers.findIndex(u => u && String(u.id) === id)
+    if (idx >= 0) {
+      latestUsers[idx] = { ...latestUsers[idx], ...safe }
+    } else {
+      latestUsers.push(safe)
+    }
+    writeJson(listFile, { users: latestUsers })
+    const workerDir = path.join(workersRoot, id)
+    ensureDir(workerDir)
+    writeJson(path.join(workerDir, 'virtual.dat'), { users: [safe] })
+    return safe
+  } catch (err) {
+    warnNative('ensureEnvInListFile.failed', {
+      envId: id,
+      error: (err && err.message) || String(err)
+    })
+    return existing || null
+  }
+}
+
 /** 启动前从 browser-list.json 刷新该环境的 virtual.dat */
 function refreshWorkerVirtualDat(envId) {
   const id = String(envId)
   const data = readJson(listFile, { users: [] })
   const item = (data.users || []).find(u => String(u.id) === id)
   if (!item) {
+    const vdatPath = path.join(workersRoot, id, 'virtual.dat')
+    const fallback = readJson(vdatPath, null)
+    const vItem = fallback && Array.isArray(fallback.users) && fallback.users[0]
+    if (vItem && String(vItem.id) === id) {
+      return sanitizeEnvItemCookies(vItem)
+    }
     throw new Error(
       `环境 ${id} 不在本地 browser-list.json，请先保存环境后再启动`
     )
@@ -1403,6 +1465,7 @@ async function launchBrowserInner(envId, req, options = {}) {
     )
   }
 
+  await ensureEnvInListFile(id, req).catch(() => {})
   const item = refreshWorkerVirtualDat(id)
 
   const userCrxPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
@@ -1442,23 +1505,13 @@ async function launchBrowserInner(envId, req, options = {}) {
     })
   }
 
-  // 曾崩溃的环境：启动前先剥 Cookie，避免「带插件首启崩 → 再剥 → 再启」白白多等一轮
+  // 曾崩溃的环境：仅预清理扩展污染，绝不在首启前预剥 Cookie（避免后台偶发超时标记 crashSkip 后直接清空登录态）
   const crashSkipVer = cloudSync.readCrashSkipVersion(id)
-  if (crashSkipVer != null && !options.skipCookieStrip && !options.sessionMode) {
-    logNative('worker.profile.prestrip', {
-      envId: id,
-      crashSkipVersion: crashSkipVer,
-      reason: 'crash-skip-before-first-spawn'
-    })
+  if (crashSkipVer != null && !options.sessionMode) {
     try {
-      stripCookieStores(workerDir)
-      forceCookieModeOff(workerDir)
       purgeExtensionPollution(workerDir)
-    } catch (preErr) {
-      warnNative('worker.profile.prestrip-failed', {
-        envId: id,
-        error: preErr && preErr.message ? preErr.message : String(preErr)
-      })
+    } catch (_) {
+      /* ignore */
     }
   }
 
@@ -1514,6 +1567,13 @@ async function launchBrowserInner(envId, req, options = {}) {
       `--user-data-dir=${workerDir}`,
       `--remote-debugging-port=${debuggingPort}`
     ]
+    if (!options.sessionMode) {
+      spawnArgs.push(
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding'
+      )
+    }
 
     if (sessionArgs.length) {
       spawnArgs.push(...sessionArgs)
@@ -1739,9 +1799,11 @@ async function launchBrowserInner(envId, req, options = {}) {
   }
 
   // 无扩展 AV（插件关 / 裸启仍崩）：先原地剥 Cookie 再启，避免直接大重置
+  // 注意：后台 sessionMode 静默任务若超时/失败，绝不剥离 Cookie 或重置目录，避免挂机时误杀登录态
   if (
     lastLaunchErr &&
     isLaunchCrashErr(lastLaunchErr) &&
+    !options.sessionMode &&
     !options._cookieStripDone &&
     !options.skipCookieStrip
   ) {
@@ -1775,6 +1837,7 @@ async function launchBrowserInner(envId, req, options = {}) {
   if (
     lastLaunchErr &&
     isLaunchCrashErr(lastLaunchErr) &&
+    !options.sessionMode &&
     !options.skipWorkerReset &&
     !options._workerResetDone
   ) {
@@ -2351,16 +2414,32 @@ async function handleNativeCall(name, params = [], req) {
     case 'setBrowserList': {
       const data = params[0] || { users: [] }
       const opt = params[1] || {}
-      writeJson(listFile, data)
+      const mode = opt.syncWorkers || 'all'
+      let finalData = data
+      // 局部增量同步（mode === 'ids' 或 opt.merge === true）时与磁盘现有 browser-list.json 合并，避免单条覆盖整表
+      if (mode === 'ids' || opt.merge === true) {
+        const existing = readJson(listFile, { users: [] })
+        const byId = new Map()
+        for (const u of (existing && existing.users) || []) {
+          if (u && u.id != null) byId.set(String(u.id), u)
+        }
+        for (const u of (data && data.users) || []) {
+          if (u && u.id != null) {
+            const prev = byId.get(String(u.id)) || {}
+            byId.set(String(u.id), { ...prev, ...u })
+          }
+        }
+        finalData = { users: Array.from(byId.values()) }
+      }
+      writeJson(listFile, finalData)
       // syncWorkers: 'all' (default) | 'ids' | 'none'
       // 列表翻页只更新 list 文件、不写全部 virtual.dat，避免环境多时卡死
-      const mode = opt.syncWorkers || 'all'
       if (mode === 'none') {
         // list cache only
       } else if (mode === 'ids') {
-        syncWorkerProfilesByIds(data, opt.ids || [])
+        syncWorkerProfilesByIds(finalData, opt.ids || [])
       } else {
-        syncWorkerProfiles(data)
+        syncWorkerProfiles(finalData)
       }
       return { ok: true }
     }
@@ -2585,6 +2664,8 @@ module.exports = {
   checkProxy,
   handleNativeCall,
   getRunningIds,
+  isLaunchInProgress,
+  ensureEnvInListFile,
   getEnvDebugPort,
   getEnvDebugInfo,
   setBrowserExitListener,

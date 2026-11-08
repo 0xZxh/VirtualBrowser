@@ -195,14 +195,18 @@ function readLocalBridgeList() {
 
 async function syncListToBridge(list, options = {}) {
   const data = { users: normalizeBrowserList(list) }
-  localStorage.setItem('list', JSON.stringify(data))
+  try {
+    localStorage.setItem('list', JSON.stringify(data))
+  } catch (err) {
+    console.warn('[native] localStorage list quota exceeded, using native bridge listFile only:', err && err.message ? err.message : err)
+  }
   const syncWorkers = options.syncWorkers || 'all'
   const opt =
     syncWorkers === 'none'
-      ? { syncWorkers: 'none' }
+      ? { syncWorkers: 'none', merge: options.merge !== false }
       : syncWorkers === 'ids'
-        ? { syncWorkers: 'ids', ids: options.ids || [] }
-        : { syncWorkers: 'all' }
+        ? { syncWorkers: 'ids', ids: options.ids || [], merge: true }
+        : { syncWorkers: 'all', merge: options.merge === true }
   // 多环境写 virtual.dat 可能超过默认 2s；失败必须抛出，避免 UI 假成功
   await chromeSendTimeout('setBrowserList', 30000, data, opt)
 }
@@ -263,7 +267,8 @@ async function fetchPageFromBackend(query = {}) {
   if (query.shopId) params.shopId = query.shopId
   if (query.ownerId) params.ownerId = query.ownerId
   if (query.view) params.view = query.view
-  const res = await fetchEnvironments(params)
+  if (query.beforeId) params.beforeId = query.beforeId
+  const res = await fetchEnvironments(params, { timeout: query.timeout })
   return parsePagePayload(res.data)
 }
 
@@ -553,10 +558,18 @@ export async function getBrowserList() {
 export async function ensureEnvInBridge(envId) {
   const id = String(envId)
   const local = readLocalBridgeList()
-  if (local.some(item => String(item.id) === id)) {
+  const existing = local.find(item => item && String(item.id) === id)
+  if (existing && existing.cookie != null && existing.ua != null) {
+    await chromeSendTimeout(
+      'setBrowserList',
+      15000,
+      { users: normalizeBrowserList([existing]) },
+      { syncWorkers: 'ids', ids: [id], merge: true }
+    ).catch(() => {})
     return
   }
   if (!getToken()) {
+    if (existing) return
     throw new Error('本地缓存中不存在该环境，无法启动')
   }
   const res = await fetchEnvironment(id)

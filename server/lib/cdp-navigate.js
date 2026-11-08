@@ -203,12 +203,15 @@ function cdpWsSend(wsUrl, method, params) {
  * Navigate an existing page (prefer virtual-worker) to url.
  * Fallback: PUT /json/new?url to open a new tab.
  */
-async function navigateToUrl(port, url, timeoutMs = 15000) {
+async function navigateToUrl(port, url, timeoutMs = 15000, options = {}) {
   await waitForCdpReady(port, timeoutMs)
   const targets = await listTargets(port)
   const pages = targets.filter(t => t.type === 'page')
+  const targetId = options && options.targetId ? String(options.targetId) : ''
   const preferred =
-    pages.find(p => /virtual-worker/i.test(String(p.url || ''))) || pages[0]
+    (targetId && pages.find(p => String(p.id) === targetId)) ||
+    pages.find(p => /virtual-worker/i.test(String(p.url || ''))) ||
+    pages[0]
 
   if (preferred && preferred.webSocketDebuggerUrl) {
     await cdpWsSend(preferred.webSocketDebuggerUrl, 'Page.navigate', { url })
@@ -226,6 +229,65 @@ async function navigateToUrl(port, url, timeoutMs = 15000) {
   throw new Error(
     `无法导航到 ${url}: no page target and json/new status ${res.status}`
   )
+}
+
+/**
+ * Open a new tab; when options.background !== false, prefer Target.createTarget({ background: true })
+ * so an open desktop browser window does not lose focus or switch its active tab.
+ */
+async function openNewTab(port, url, options = {}) {
+  const targetUrl = url || 'about:blank'
+  const background = options.background !== false
+  if (background) {
+    try {
+      const targets = await listTargets(port)
+      const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
+      if (page && page.webSocketDebuggerUrl) {
+        const created = await cdpWsSend(page.webSocketDebuggerUrl, 'Target.createTarget', {
+          url: targetUrl,
+          background: true
+        })
+        if (created && created.targetId) {
+          return { id: created.targetId, targetId: created.targetId }
+        }
+      }
+    } catch (_) {
+      // fallback to /json/new
+    }
+  }
+  const encoded = encodeURI(targetUrl)
+  const res = await httpRequest(`http://127.0.0.1:${port}/json/new?${encoded}`, {
+    method: 'PUT',
+    timeout: 5000
+  })
+  if (res.status >= 200 && res.status < 300) {
+    try {
+      const parsed = JSON.parse(res.body)
+      if (parsed && parsed.id && !parsed.targetId) parsed.targetId = parsed.id
+      return parsed
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+async function closeTab(port, targetId) {
+  if (!targetId) return false
+  try {
+    const targets = await listTargets(port)
+    const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
+    if (page && page.webSocketDebuggerUrl) {
+      await cdpWsSend(page.webSocketDebuggerUrl, 'Target.closeTarget', {
+        targetId: String(targetId)
+      }).catch(() => {})
+    }
+  } catch (_) {}
+  const res = await httpRequest(`http://127.0.0.1:${port}/json/close/${targetId}`, {
+    method: 'GET',
+    timeout: 5000
+  }).catch(() => null)
+  return !!(res && res.status >= 200 && res.status < 300)
 }
 
 /**
@@ -307,10 +369,14 @@ async function injectCookies(port, cookies, timeoutMs = 15000) {
 /**
  * Pick a page target; prefer URL matching preferUrlRe if provided.
  */
-async function pickPageTarget(port, preferUrlRe) {
+async function pickPageTarget(port, preferUrlRe, targetId) {
   const targets = await listTargets(port)
   const pages = targets.filter(t => t.type === 'page')
   if (!pages.length) return null
+  if (targetId) {
+    const exact = pages.find(p => String(p.id) === String(targetId))
+    if (exact) return exact
+  }
   if (preferUrlRe) {
     const hit = pages.find(p => preferUrlRe.test(String(p.url || '')))
     if (hit) return hit
@@ -555,7 +621,7 @@ async function collectNetworkResponses(port, options = {}) {
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 12000
   const maxBodies = options.maxBodies != null ? Number(options.maxBodies) : 40
   await waitForCdpReady(port, 15000)
-  const preferred = await pickPageTarget(port, options.preferUrlRe)
+  const preferred = await pickPageTarget(port, options.preferUrlRe, options.targetId)
   if (!preferred || !preferred.webSocketDebuggerUrl) {
     throw new Error('CDP: no page target for network intercept')
   }
@@ -632,7 +698,7 @@ async function collectNetworkResponses(port, options = {}) {
 async function cdpEvaluateOn(port, expression, options = {}) {
   const timeoutMs = options.timeoutMs != null ? options.timeoutMs : 15000
   await waitForCdpReady(port, timeoutMs)
-  const preferred = await pickPageTarget(port, options.preferUrlRe)
+  const preferred = await pickPageTarget(port, options.preferUrlRe, options.targetId)
   if (!preferred || !preferred.webSocketDebuggerUrl) {
     throw new Error('CDP: no page target for Runtime.evaluate')
   }
@@ -665,5 +731,7 @@ module.exports = {
   pickPageTarget,
   openCdpSession,
   collectNetworkResponses,
-  matchUrlPatterns
+  matchUrlPatterns,
+  openNewTab,
+  closeTab
 }

@@ -217,6 +217,19 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     if (shopIdFilter) {
       query['payload.siteSnapshot.jddj.shopId'] = shopIdFilter
     }
+    const beforeId = filter.beforeId != null ? String(filter.beforeId).trim() : ''
+    if (beforeId && Number.isFinite(Number(beforeId))) {
+      and.push({
+        $expr: {
+          $lt: [
+            {
+              $convert: { input: '$envId', to: 'int', onError: 0, onNull: 0 }
+            },
+            Number(beforeId)
+          ]
+        }
+      })
+    }
     const q = filter.q != null ? String(filter.q).trim() : ''
     if (q) {
       const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

@@ -251,13 +251,14 @@ async function scrapeJddjRuzhu(port, options = {}) {
   const entryUrl = String(options.entryUrl || selectors.DEFAULT_RUZHU_URL).trim()
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 12000
   const logCtx = options.logContext && typeof options.logContext === 'object' ? options.logContext : {}
+  const targetId = options.targetId || null
   const fetchedAt = new Date().toISOString()
   let subAccounts = []
 
   try {
     await cdpNavigate.waitForCdpReady(port, 15000)
     const navAt = Date.now()
-    await cdpNavigate.navigateToUrl(port, entryUrl, 20000)
+    await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
     await new Promise(r => setTimeout(r, 1500))
     logNative('jddj.ruzhu.navigate', {
       runId: logCtx.runId || null,
@@ -274,7 +275,8 @@ async function scrapeJddjRuzhu(port, options = {}) {
         navigateUrl: entryUrl,
         collectMs,
         preferUrlRe: /sff\.jddj\.com|ruzhu\.jddj\.com|jddj\.com/i,
-        maxBodies: 40
+        maxBodies: 40,
+        targetId
       })
       logNative('jddj.ruzhu.network', {
         runId: logCtx.runId || null,
@@ -309,7 +311,8 @@ async function scrapeJddjRuzhu(port, options = {}) {
     try {
       dom = await cdpNavigate.cdpEvaluateOn(port, buildDomEvalScript(), {
         preferUrlRe: /ruzhu\.jddj\.com|jddj\.com/i,
-        timeoutMs: 15000
+        timeoutMs: 15000,
+        targetId
       })
       logNative('jddj.ruzhu.dom', {
         runId: logCtx.runId || null,

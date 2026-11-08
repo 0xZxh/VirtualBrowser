@@ -266,6 +266,14 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       parts.push(`json_extract(payload, '$.siteSnapshot.jddj.shopId') = ?`)
       params.push(shopIdFilter)
     }
+    const beforeId = filter.beforeId != null ? String(filter.beforeId).trim() : ''
+    if (beforeId) {
+      const n = Number(beforeId)
+      if (Number.isFinite(n)) {
+        parts.push('CAST(env_id AS INTEGER) < ?')
+        params.push(n)
+      }
+    }
     const q = filter.q != null ? String(filter.q).trim() : ''
     if (q) {
       parts.push(

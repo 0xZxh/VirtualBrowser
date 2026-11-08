@@ -81,7 +81,10 @@
             <el-switch v-model="jddjRefreshLeader" @change="onJddjRefreshLeaderChange" />
           </span>
         </el-tooltip>
-        <span v-if="isAdmin && jddjScheduleNextAt" class="jddj-schedule-next">
+        <span
+          v-if="isAdmin && (jddjScheduleRunningText || jddjScheduleNextAt)"
+          class="jddj-schedule-next"
+        >
           {{ jddjScheduleNextLabel }}
         </span>
         <el-button plain @click="showSettingsDialog">IP查询API设置</el-button>
@@ -247,6 +250,15 @@
             >
               <el-tag size="mini" type="danger" class="jddj-offline-tag">
                 {{ $t('browser.jddjMaybeOffline') }}
+              </el-tag>
+            </el-tooltip>
+            <el-tooltip
+              v-else-if="jddjNeedsRefresh(row)"
+              :content="$t('browser.jddjNeedsRefreshHint')"
+              placement="top"
+            >
+              <el-tag size="mini" type="warning" class="jddj-stale-tag">
+                {{ $t('browser.jddjNeedsRefresh') }}
               </el-tag>
             </el-tooltip>
           </div>
@@ -1329,6 +1341,7 @@ export default {
       Channel: 'selfhost',
       /** 本机是否负责自动刷新（global.dat.jddjRefreshLeader，缺省 false） */
       jddjRefreshLeader: false,
+      jddjScheduleRunningText: '',
       saveApi: false,
       selectedRows: [],
       /** 跨刷新保留勾选（id 一律转 string） */
@@ -1547,6 +1560,7 @@ export default {
       return Math.min(92, 30 + Math.round(((p.current || 0) / p.total) * 60))
     },
     jddjScheduleNextLabel() {
+      if (this.jddjScheduleRunningText) return this.jddjScheduleRunningText
       if (!this.jddjScheduleNextAt) return ''
       return `下次刷新: ${this.formatJddjTime(this.jddjScheduleNextAt)}`
     }
@@ -1819,6 +1833,12 @@ export default {
       const st = getJddjScheduleState()
       this.jddjScheduleIntervalMs = st.intervalMs || 30 * 60 * 1000
       this.jddjScheduleNextAt = st.nextAt || null
+      if (st.running && st.currentProgress) {
+        const p = st.currentProgress
+        this.jddjScheduleRunningText = `自动刷新中 (${p.index}/${p.total}) · 环境 ${p.envId}`
+      } else if (!st.running) {
+        this.jddjScheduleRunningText = ''
+      }
     },
     onJddjScheduleEvent(detail) {
       if (!detail) return
@@ -1828,12 +1848,38 @@ export default {
       }
       if (detail.event === 'stopped') {
         this.jddjScheduleNextAt = null
+        this.jddjScheduleRunningText = ''
+      }
+      if (detail.event === 'tick') {
+        const total = Number(detail.enabledCount) || 0
+        this.jddjScheduleRunningText = total > 0 ? `自动刷新准备中 (0/${total})...` : ''
+      }
+      if (detail.event === 'env-refresh-start' && detail.envId) {
+        const progress =
+          detail.total > 0 ? `(${detail.index}/${detail.total})` : `(第 ${detail.index} 家)`
+        this.jddjScheduleRunningText = `自动刷新中 ${progress} · 环境 ${detail.envId}`
+        const row = (this.list || []).find(r => String(r.id) === String(detail.envId))
+        if (row) {
+          this.$set(row, 'jddjLoading', true)
+        }
       }
       if (detail.event === 'env-refreshed' && detail.envId) {
         const row = (this.list || []).find(r => String(r.id) === String(detail.envId))
-        if (row && detail.result) {
-          this.applyJddjResultToRow(row, detail.result)
+        if (row) {
+          this.$set(row, 'jddjLoading', false)
+          if (detail.result) {
+            this.applyJddjResultToRow(row, detail.result)
+          }
+          getProfileSyncStatus(String(detail.envId))
+            .then(status => {
+              this.$set(row, 'syncStatus', status)
+            })
+            .catch(() => {})
         }
+      }
+      if (detail.event === 'tick-end') {
+        this.jddjScheduleRunningText = ''
+        if (detail.nextAt) this.jddjScheduleNextAt = detail.nextAt
       }
     },
     updateTableHeight() {
@@ -2000,18 +2046,30 @@ export default {
       if (this.jddjQueryFailed(row)) return this.jddjQueryFailedHint(row)
       return this.$t('browser.jddjMaybeOfflineHint')
     },
+    /**
+     * 「掉线」仅表示会话/登录探测明确失败。
+     * 不把「超过 12 小时未刷新」「无 lastRefreshAt」「营业状态未知」当成掉线——
+     * 那些只说明还没跑刷新，Cookie 仍可能可启动（责任机关着时尤易误伤整表）。
+     */
     jddjMaybeOffline(row) {
       const snap = this.getJddjSnapshot(row)
       if (!snap) return false
-      if (snap.ok === false) return true
-      if (snap.sessionAlive === false) return true
       const err = String(snap.error || '')
-      if (/登录失效|未登录|请登录|登录已过期|重新登录/i.test(err)) return true
-      // 兼容旧快照：状态未知且从未探活成功 → 仍视为掉线
-      if (snap.businessStatus === '未知' && snap.sessionAlive !== true && !snap.accountName) {
+      const loginDead = /登录失效|未登录|请登录|登录已过期|重新登录|会话探测失败/i.test(err)
+      if (loginDead) return true
+      // sessionAlive===false 仅在有登录/会话类错误时标掉线（避免解析失败误杀）
+      if (snap.sessionAlive === false && (loginDead || /登录|cookie|会话/i.test(err))) {
         return true
       }
+      if (snap.ok === false && /登录|cookie|会话|未登录/i.test(err)) return true
+      return false
+    },
+    /** 开启自动刷新但久未成功刷新：提示「待刷新」，不是掉线 */
+    jddjNeedsRefresh(row) {
       if (!this.isJddjAutoEnabled(row)) return false
+      if (this.jddjMaybeOffline(row)) return false
+      const snap = this.getJddjSnapshot(row)
+      if (!snap) return true
       const last = snap.lastRefreshAt
       if (!last) return true
       const staleMs = 12 * 60 * 60 * 1000
@@ -2255,7 +2313,12 @@ export default {
         (result.siteSnapshot && result.siteSnapshot.jddj) ||
         (result.shopName != null || result.orders != null || result.ok != null ? result : null)
       if (!snap) return
-      const siteSnapshot = { ...(row.siteSnapshot || {}), jddj: snap }
+      const prevJddj = (row.siteSnapshot && row.siteSnapshot.jddj) || {}
+      const mergedJddj = { ...prevJddj, ...snap }
+      if (!mergedJddj.lastRefreshAt && prevJddj.lastRefreshAt) {
+        mergedJddj.lastRefreshAt = prevJddj.lastRefreshAt
+      }
+      const siteSnapshot = { ...(row.siteSnapshot || {}), jddj: mergedJddj }
       this.$set(row, 'siteSnapshot', siteSnapshot)
     },
     async handleRefreshJddj(row, options = {}) {
@@ -2377,7 +2440,11 @@ export default {
         this.GlobalData = { ...(this.GlobalData || {}), jddjRefreshLeader: leader }
         this.jddjRefreshLeader = leader
         if (leader) {
-          await startJddjSchedule({ globalData: this.GlobalData })
+          await startJddjSchedule({
+            globalData: this.GlobalData,
+            immediate: true,
+            forceRestart: true
+          })
         } else {
           stopJddjSchedule()
         }
