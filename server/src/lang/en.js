@@ -53,7 +53,13 @@ export default {
     name: 'Name',
     browser: 'Browser',
     name_placeholder: 'Please enter browser name',
-    search_placeholder: 'Name / ID / Shop ID',
+    search_placeholder: 'Name / ID / shop',
+    searchFieldAll: 'All',
+    searchFieldShop: 'Shop',
+    searchFieldName: 'Name',
+    searchPlaceholderId: 'Environment ID',
+    searchPlaceholderShop: 'Shop ID or shop name',
+    searchPlaceholderName: 'Name or shop name',
     group: 'Group',
     owner: 'Owner',
     members: 'Members',
@@ -148,6 +154,7 @@ export default {
     jddjSubAccountStatus: 'Status',
     jddjDuplicateShopId: 'Duplicate',
     lastRefresh: 'Last refresh',
+    jddjFirstLogin: 'First login',
     cloudSyncNotJddjHint:
       'Cloud sync only compares profile versions; it does not mean JDDJ login status. Cross-device credentials use the password-sync extension (page “录入账号”).',
     jddjScheduleHint:

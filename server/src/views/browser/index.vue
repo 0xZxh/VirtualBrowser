@@ -58,10 +58,20 @@
             :value="u.id"
           />
         </el-select>
+        <el-select
+          v-model="listQuery.searchField"
+          class="toolbar-search-field"
+          @change="handleFilter"
+        >
+          <el-option :label="$t('browser.searchFieldAll')" value="all" />
+          <el-option label="ID" value="id" />
+          <el-option :label="$t('browser.searchFieldShop')" value="shop" />
+          <el-option :label="$t('browser.searchFieldName')" value="name" />
+        </el-select>
         <el-input
           v-model="listQuery.title"
           class="toolbar-input"
-          :placeholder="$t('browser.search_placeholder')"
+          :placeholder="searchPlaceholder"
           clearable
           @keyup.enter.native="handleFilter"
           @clear="handleFilter"
@@ -124,7 +134,7 @@
       :data="list"
       :height="tableHeight"
       :row-key="getRowKey"
-      :default-sort="{ prop: 'id', order: 'ascending' }"
+      :default-sort="{ prop: 'id', order: 'descending' }"
       border
       fit
       class="browser-table"
@@ -150,7 +160,9 @@
       </el-table-column>
       <el-table-column
         :label="$t('browser.name')"
+        prop="name"
         column-key="name"
+        sortable="custom"
         :min-width="columnWidths.name || 80"
         resizable
       >
@@ -215,7 +227,9 @@
       </el-table-column>
       <el-table-column
         :label="$t('browser.shopId')"
+        prop="shopId"
         column-key="shopId"
+        sortable="custom"
         :width="columnWidths.shopId || 120"
         align="center"
         show-overflow-tooltip
@@ -243,6 +257,9 @@
         <template slot-scope="{ row }">
           <div class="last-refresh-cell">
             <span>{{ jddjLastRefreshAt(row) || '—' }}</span>
+            <div v-if="jddjFirstLoginAt(row)" class="jddj-first-login">
+              {{ $t('browser.jddjFirstLogin') }} {{ jddjFirstLoginAt(row) }}
+            </div>
             <el-tooltip
               v-if="jddjMaybeOffline(row)"
               :content="jddjOfflineHint(row)"
@@ -1197,10 +1214,16 @@ import {
   stopJddjSchedule,
   runJddjScheduleTick,
   getJddjScheduleState,
-  subscribeJddjSchedule
+  subscribeJddjSchedule,
+  rememberJddjOverlay,
+  applyJddjOverlayToItems
 } from '@/utils/jddj-schedule-runner'
 import { parseShopIdFromCookies, mergeShopIdIntoSnapshot } from '@lib/jddj-shop-id'
-import { readExcelCookieRows, buildCookieExcelTemplateBuffer } from '@lib/excel-cookie-import'
+import {
+  readExcelCookieRows,
+  buildCookieExcelTemplateBuffer,
+  buildJddjShopExportBuffer
+} from '@lib/excel-cookie-import'
 import { saveAs } from 'file-saver'
 import waves from '@/directive/waves' // waves directive
 import random from 'random'
@@ -1228,6 +1251,7 @@ import { getFontList } from '@/utils/fonts'
 import { compareVersions } from 'compare-versions'
 import {
   domainFromHomepage,
+  fingerprintCookies,
   normalizeCookieEntry,
   normalizeCookieList,
   parseCookieInput
@@ -1382,7 +1406,8 @@ export default {
         title: undefined,
         group: '',
         ownerId: '',
-        sortBy: 'createdAt',
+        searchField: 'all',
+        sortBy: 'id',
         sortOrder: 'desc'
       },
       dialogFormVisible: false,
@@ -1563,6 +1588,13 @@ export default {
       if (this.jddjScheduleRunningText) return this.jddjScheduleRunningText
       if (!this.jddjScheduleNextAt) return ''
       return `下次刷新: ${this.formatJddjTime(this.jddjScheduleNextAt)}`
+    },
+    searchPlaceholder() {
+      const field = this.listQuery.searchField
+      if (field === 'id') return this.$t('browser.searchPlaceholderId')
+      if (field === 'shop') return this.$t('browser.searchPlaceholderShop')
+      if (field === 'name') return this.$t('browser.searchPlaceholderName')
+      return this.$t('browser.search_placeholder')
     }
   },
   watch: {
@@ -1835,7 +1867,8 @@ export default {
       this.jddjScheduleNextAt = st.nextAt || null
       if (st.running && st.currentProgress) {
         const p = st.currentProgress
-        this.jddjScheduleRunningText = `自动刷新中 (${p.index}/${p.total}) · 环境 ${p.envId}`
+        this.jddjScheduleRunningText =
+          p.total > 0 ? `自动刷新中 ${p.envId}（${p.index}/${p.total}）` : `自动刷新中 ${p.envId}`
       } else if (!st.running) {
         this.jddjScheduleRunningText = ''
       }
@@ -1851,19 +1884,27 @@ export default {
         this.jddjScheduleRunningText = ''
       }
       if (detail.event === 'tick') {
-        const total = Number(detail.enabledCount) || 0
-        this.jddjScheduleRunningText = total > 0 ? `自动刷新准备中 (0/${total})...` : ''
+        const total = Number(detail.batchTotal) || Number(detail.enabledCount) || 0
+        this.jddjScheduleRunningText = total > 0 ? `自动刷新准备中（0/${total}）` : ''
       }
       if (detail.event === 'env-refresh-start' && detail.envId) {
-        const progress =
-          detail.total > 0 ? `(${detail.index}/${detail.total})` : `(第 ${detail.index} 家)`
-        this.jddjScheduleRunningText = `自动刷新中 ${progress} · 环境 ${detail.envId}`
+        const total = Number(detail.total) || 0
+        const index = Number(detail.index) || 0
+        this.jddjScheduleRunningText =
+          total > 0
+            ? `自动刷新中 ${detail.envId}（${index}/${total}）`
+            : `自动刷新中 ${detail.envId}`
         const row = (this.list || []).find(r => String(r.id) === String(detail.envId))
         if (row) {
           this.$set(row, 'jddjLoading', true)
         }
       }
       if (detail.event === 'env-refreshed' && detail.envId) {
+        const snap =
+          (detail.result && detail.result.jddj) ||
+          (detail.result && detail.result.siteSnapshot && detail.result.siteSnapshot.jddj) ||
+          null
+        if (snap) rememberJddjOverlay(detail.envId, snap)
         const row = (this.list || []).find(r => String(r.id) === String(detail.envId))
         if (row) {
           this.$set(row, 'jddjLoading', false)
@@ -1878,7 +1919,11 @@ export default {
         }
       }
       if (detail.event === 'tick-end') {
-        this.jddjScheduleRunningText = ''
+        if (detail.yielded === 'manual-browser') {
+          this.jddjScheduleRunningText = '有浏览器窗口打开，本轮自动刷新已暂停'
+        } else {
+          this.jddjScheduleRunningText = ''
+        }
         if (detail.nextAt) this.jddjScheduleNextAt = detail.nextAt
       }
     },
@@ -1966,6 +2011,8 @@ export default {
     jddjShopName(row) {
       const snap = this.getJddjSnapshot(row)
       if (snap && snap.shopName) return snap.shopName
+      const shopId = this.jddjShopId(row)
+      if (shopId) return shopId
       return this.$t('browser.jddjEmpty')
     },
     jddjBusinessStatus(row) {
@@ -2041,6 +2088,24 @@ export default {
     jddjLastRefreshAt(row) {
       const snap = this.getJddjSnapshot(row)
       return this.formatJddjTime(snap && snap.lastRefreshAt)
+    },
+    jddjFirstLoginAt(row) {
+      const snap = this.getJddjSnapshot(row)
+      return this.formatJddjTime(snap && snap.firstLoginAt)
+    },
+    jddjExportView(row) {
+      const jddj = (row && row.siteSnapshot && row.siteSnapshot.jddj) || {}
+      const subs = Array.isArray(jddj.subAccounts) ? jddj.subAccounts : []
+      const subPhone = subs.map(a => a && (a.phone || a.mobile || a.tel)).find(Boolean) || ''
+      return {
+        shopName: jddj.shopName || '',
+        shopId: jddj.shopId != null ? String(jddj.shopId) : '',
+        phone: jddj.phone || subPhone || '',
+        address: jddj.address || '',
+        businessStatus: jddj.businessStatus || '',
+        firstLoginAt: jddj.firstLoginAt || '',
+        lastRefreshAt: jddj.lastRefreshAt || ''
+      }
     },
     jddjOfflineHint(row) {
       if (this.jddjQueryFailed(row)) return this.jddjQueryFailedHint(row)
@@ -2314,10 +2379,29 @@ export default {
         (result.shopName != null || result.orders != null || result.ok != null ? result : null)
       if (!snap) return
       const prevJddj = (row.siteSnapshot && row.siteSnapshot.jddj) || {}
-      const mergedJddj = { ...prevJddj, ...snap }
+      const keepIfEmpty = new Set([
+        'shopName',
+        'shopId',
+        'phone',
+        'address',
+        'firstLoginAt',
+        'lastRefreshAt'
+      ])
+      const mergedJddj = { ...prevJddj }
+      Object.keys(snap).forEach(key => {
+        const value = snap[key]
+        if (value == null || value === '') {
+          if (keepIfEmpty.has(key)) return
+        }
+        mergedJddj[key] = value
+      })
       if (!mergedJddj.lastRefreshAt && prevJddj.lastRefreshAt) {
         mergedJddj.lastRefreshAt = prevJddj.lastRefreshAt
       }
+      if (!mergedJddj.firstLoginAt && prevJddj.firstLoginAt) {
+        mergedJddj.firstLoginAt = prevJddj.firstLoginAt
+      }
+      rememberJddjOverlay(row.id, mergedJddj)
       const siteSnapshot = { ...(row.siteSnapshot || {}), jddj: mergedJddj }
       this.$set(row, 'siteSnapshot', siteSnapshot)
     },
@@ -2340,7 +2424,7 @@ export default {
           this.$set(row, 'jddjLoading', false)
           console.warn('[jddj] force clear jddjLoading after watchdog', envId)
         }
-      }, 130000)
+      }, 400000)
       try {
         await ensureEnvInBridge(envId).catch(() => {})
         const result = await runJddjFetch(envId)
@@ -2481,6 +2565,7 @@ export default {
             limit: this.listQuery.limit || 20,
             group: this.listQuery.group || undefined,
             q: title || undefined,
+            qField: this.listQuery.searchField || 'all',
             ownerId: this.listQuery.ownerId || undefined,
             sortBy: this.listQuery.sortBy || 'id',
             sortOrder: this.listQuery.sortOrder || 'asc',
@@ -2499,7 +2584,7 @@ export default {
         } else {
           this.syncJddjScheduleUiFromRunner()
         }
-        this.list = scrubBrowserListUiFlags(result.items || [])
+        this.list = applyJddjOverlayToItems(scrubBrowserListUiFlags(result.items || []))
         this.listTotal = Number(result.total) || 0
         const maxPage = Math.max(1, Math.ceil(this.listTotal / (this.listQuery.limit || 20)) || 1)
         if (this.listQuery.page > maxPage) {
@@ -2631,16 +2716,18 @@ export default {
       )}:${pad(d.getMinutes())}`
     },
     handleListSortChange({ prop, order }) {
-      if (!order) {
-        this.listQuery.sortBy = 'id'
-        this.listQuery.sortOrder = 'asc'
-      } else if (prop === 'createdAt' || prop === 'timestamp') {
-        this.listQuery.sortBy = 'createdAt'
-        this.listQuery.sortOrder = order === 'descending' ? 'desc' : 'asc'
-      } else {
-        this.listQuery.sortBy = 'id'
-        this.listQuery.sortOrder = order === 'descending' ? 'desc' : 'asc'
+      let sortBy = 'id'
+      let sortOrder = 'desc'
+      if (order) {
+        sortOrder = order === 'descending' ? 'desc' : 'asc'
+        if (prop === 'createdAt' || prop === 'timestamp') sortBy = 'createdAt'
+        else if (prop === 'name') sortBy = 'name'
+        else if (prop === 'shopId') sortBy = 'shopId'
+        else sortBy = 'id'
       }
+      if (this.listQuery.sortBy === sortBy && this.listQuery.sortOrder === sortOrder) return
+      this.listQuery.sortBy = sortBy
+      this.listQuery.sortOrder = sortOrder
       this.listQuery.page = 1
       this.getList()
     },
@@ -3112,6 +3199,17 @@ export default {
             }
           } else if (Array.isArray(data.cookie.value)) {
             data.cookie.value = normalizeCookieList(data.cookie.value)
+          }
+        }
+        if (
+          Number(data.cookie.mode) === 1 &&
+          Array.isArray(data.cookie.value) &&
+          data.cookie.value.length
+        ) {
+          const nextRev = fingerprintCookies(data.cookie.value)
+          if (data.cookie.rev !== nextRev) {
+            data.cookie.rev = nextRev
+            data.cookie.revAt = new Date().toISOString()
           }
         }
         // mode!==1：不清空已有 Cookie，避免编辑再存抹掉导入数据；运行时仍仅 mode=1 注入
@@ -3755,12 +3853,38 @@ export default {
         )
         return
       }
+      const enriched = fullRows.map(row => {
+        const view = this.jddjExportView(row)
+        return { ...row, ...view }
+      })
       var currentDate = new Date().toISOString().replace(/[-:]/g, '')
       var fileName = 'xianfu_' + currentDate + '.json'
-      var blob = new Blob([JSON.stringify(fullRows, null, 2)], {
+      var blob = new Blob([JSON.stringify(enriched, null, 2)], {
         type: 'application/json;charset=utf-8'
       })
       saveAs(blob, fileName)
+      try {
+        const sheetRows = enriched.map(row => ({
+          id: row.id,
+          name: row.name,
+          shopName: row.shopName,
+          shopId: row.shopId,
+          phone: row.phone,
+          address: row.address,
+          businessStatus: row.businessStatus,
+          firstLoginAt: row.firstLoginAt,
+          lastRefreshAt: row.lastRefreshAt
+        }))
+        const buf = buildJddjShopExportBuffer(sheetRows)
+        saveAs(
+          new Blob([buf], {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          }),
+          'xianfu_shops_' + currentDate + '.xlsx'
+        )
+      } catch (err) {
+        this.$message.warning('表格导出失败: ' + (err && err.message ? err.message : String(err)))
+      }
     },
     async checkProxy() {
       this.checkProxyState.checking = true
@@ -4257,6 +4381,10 @@ export default {
     width: 150px;
   }
 
+  .toolbar-search-field {
+    width: 88px;
+  }
+
   .toolbar-input {
     width: 200px;
   }
@@ -4356,6 +4484,13 @@ export default {
   justify-content: center;
   flex-wrap: wrap;
   gap: 2px;
+}
+
+.jddj-first-login {
+  width: 100%;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 .jddj-offline-tag {

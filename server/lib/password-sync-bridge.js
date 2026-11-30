@@ -20,6 +20,8 @@ let listenPort = 0
 const sessions = new Map()
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000
+/** envId -> 上次记下的 status:entryCount，状态没变就不再刷日志 */
+const lastBridgeGetLog = new Map()
 
 function pruneSessions() {
   const now = Date.now()
@@ -199,11 +201,18 @@ function handleRequest(req, res) {
         return
       }
       const result = await proxyGetEntries(session, url.searchParams.get('origin') || '')
-      logNative('password-sync.bridge.get', {
-        envId: session.envId,
-        status: result.status,
-        entryCount: (result.body && result.body.entries && result.body.entries.length) || 0
-      })
+      const entryCount =
+        (result.body && result.body.entries && result.body.entries.length) || 0
+      const sig = `${result.status}:${entryCount}`
+      const prevSig = lastBridgeGetLog.get(String(session.envId))
+      if (result.status >= 400 || prevSig !== sig) {
+        lastBridgeGetLog.set(String(session.envId), sig)
+        logNative('password-sync.bridge.get', {
+          envId: session.envId,
+          status: result.status,
+          entryCount
+        })
+      }
       sendJson(res, result.status, result.body)
       return
     }

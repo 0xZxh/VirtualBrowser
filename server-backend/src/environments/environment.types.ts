@@ -107,7 +107,10 @@ export function toBrowserItemSummary(record: EnvironmentRecord): BrowserEnvironm
       jddj: {
         shopId: jddjRaw.shopId,
         shopName: jddjRaw.shopName,
+        phone: jddjRaw.phone,
+        address: jddjRaw.address,
         businessStatus: jddjRaw.businessStatus,
+        firstLoginAt: jddjRaw.firstLoginAt,
         lastRefreshAt: jddjRaw.lastRefreshAt,
         sessionAlive: jddjRaw.sessionAlive,
         ok: jddjRaw.ok,

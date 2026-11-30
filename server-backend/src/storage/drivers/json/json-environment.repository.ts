@@ -11,7 +11,12 @@ import {
   EnvironmentPageOptions,
   EnvironmentRepository
 } from '../../interfaces/environment.repository'
-import { extractJddjShopId, matchesGroupFilter } from '../../group-filter.util'
+import {
+  extractJddjShopId,
+  extractJddjShopName,
+  matchesEnvironmentQuery,
+  matchesGroupFilter
+} from '../../group-filter.util'
 import { JsonEnvironmentRow, JsonStoreService } from './json-store.service'
 
 @Injectable()
@@ -52,7 +57,10 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
   ): Promise<EnvironmentRecord[]> {
     const skip = Math.max(0, options.skip || 0)
     const limit = Math.max(1, options.limit || 20)
-    const sortBy = options.sortBy === 'createdAt' ? 'createdAt' : 'id'
+    const sortBy =
+      options.sortBy === 'createdAt' || options.sortBy === 'name' || options.sortBy === 'shopId'
+        ? options.sortBy
+        : 'id'
     const desc = options.sortOrder === 'desc'
     const rows = this.filterRows(filter, sortBy, desc)
     return rows.slice(skip, skip + limit).map(row => this.mapRow(row))
@@ -160,7 +168,7 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
 
   private filterRows(
     filter: EnvironmentListFilter,
-    sortBy: 'id' | 'createdAt' = 'id',
+    sortBy: 'id' | 'createdAt' | 'name' | 'shopId' = 'id',
     desc = false
   ): JsonEnvironmentRow[] {
     const q = filter.q != null ? String(filter.q).trim().toLowerCase() : ''
@@ -176,10 +184,18 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
         if (!(Number.isFinite(before) && Number.isFinite(idn) && idn < before)) return false
       }
       if (q) {
-        const name = String(row.name || '').toLowerCase()
-        const envId = String(row.envId || '').toLowerCase()
-        const shopId = rowShopId.toLowerCase()
-        if (!name.includes(q) && !envId.includes(q) && !shopId.includes(q)) return false
+        if (
+          !matchesEnvironmentQuery({
+            q,
+            field: filter.qField,
+            name: row.name,
+            envId: row.envId,
+            shopId: rowShopId,
+            shopName: extractJddjShopName(row.payload || {})
+          })
+        ) {
+          return false
+        }
       }
       return true
     })
@@ -189,6 +205,14 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
         const ta = Date.parse(String(a.createdAt || '')) || 0
         const tb = Date.parse(String(b.createdAt || '')) || 0
         if (ta !== tb) return (ta - tb) * mul
+      } else if (sortBy === 'name') {
+        const byName = String(a.name || '').localeCompare(String(b.name || ''), 'zh')
+        if (byName !== 0) return byName * mul
+      } else if (sortBy === 'shopId') {
+        const byShop = extractJddjShopId(a.payload).localeCompare(extractJddjShopId(b.payload), undefined, {
+          numeric: true
+        })
+        if (byShop !== 0) return byShop * mul
       }
       return a.envId.localeCompare(b.envId, undefined, { numeric: true }) * mul
     })

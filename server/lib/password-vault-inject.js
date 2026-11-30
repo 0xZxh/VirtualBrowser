@@ -209,7 +209,7 @@ async function maybeInjectPasswordVault(opts) {
     const result = await cdpNavigate.cdpEvaluateOn(
       opts.port,
       buildFillExpression(entry.username, entry.password),
-      { timeoutMs: 12000, preferUrlRe }
+      { timeoutMs: 12000, preferUrlRe, targetId: opts.targetId || undefined }
     )
     logNative('password-vault.inject', {
       envId,

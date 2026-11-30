@@ -4,6 +4,7 @@
  */
 const fs = require('fs')
 const path = require('path')
+const { Worker } = require('worker_threads')
 const { getBrowserListFile, getWorkersRoot } = require('../../config/vb-paths')
 const { normalizeCookieEntry } = require('./cookie-normalize')
 const cdpNavigate = require('./cdp-navigate')
@@ -15,11 +16,17 @@ const ruzhuSelectors = require('./jddj-ruzhu-selectors')
 const { parseShopIdFromCookies } = require('./jddj-shop-id')
 const profileSync = require('./profile-sync')
 const cloudSync = require('./cloud-sync')
+const passwordVaultInject = require('./password-vault-inject')
 const { logNative, warnNative, errorNative } = require('./file-logger')
 
 const MAX_CONCURRENT = 2
-const DEFAULT_SESSION_TIMEOUT_MS = 90000
+// 含导航、抓店铺、ruzhu 子账号。90s 会在落库前杀掉进程，最近刷新时间永远不变。
+const DEFAULT_SESSION_TIMEOUT_MS = 240000
 const DEFAULT_PULL_TIMEOUT_MS = 25000
+const RUZHU_FRESH_MS = 6 * 60 * 60 * 1000
+
+/** 挂机 profile 打包串行，且不挡下一家启动 */
+let packChain = Promise.resolve()
 
 /** @type {Array<{ run: () => Promise<any>, resolve: Function, reject: Function }>} */
 const queue = []
@@ -42,7 +49,7 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data), 'utf8')
 }
 
-const JOB_HARD_TIMEOUT_MS = 150000
+const JOB_HARD_TIMEOUT_MS = 360000
 
 function pump() {
   while (active < MAX_CONCURRENT && queue.length) {
@@ -191,16 +198,17 @@ function writeCookiesToLocalProfile(envId, cookies) {
     }
     item = {
       ...item,
-      cookie: { mode: 1, value: normalized }
+      cookie: { mode: 1, value: normalized, ...cookieRevFields(item.cookie) }
     }
     ensureDir(workerDir)
     writeJson(datPath, { users: [item] })
     return { cookieCount: normalized.length, item, skippedList: true }
   }
 
+  const prevCookie = users[idx] && users[idx].cookie
   users[idx] = {
     ...users[idx],
-    cookie: { mode: 1, value: normalized }
+    cookie: { mode: 1, value: normalized, ...cookieRevFields(prevCookie) }
   }
   writeJson(listFile, { users })
 
@@ -247,16 +255,327 @@ function isLocalProfileLoggedIn(envId) {
   return hasJddjUserCookie(readCookiesFromLocalProfile(envId))
 }
 
+function cookieRevFields(cookie) {
+  if (!cookie || cookie.rev == null || cookie.rev === '') return {}
+  const out = { rev: cookie.rev }
+  if (cookie.revAt) out.revAt = cookie.revAt
+  return out
+}
+
+function readStoredCookieMeta(envId) {
+  const id = String(envId)
+  try {
+    const data = readJson(getBrowserListFile(), { users: [] })
+    const item = (data.users || []).find(u => u && String(u.id) === id)
+    if (item && item.cookie) return item.cookie
+  } catch (_) {
+    // ignore
+  }
+  return null
+}
+
+function ruzhuIsFresh(snap) {
+  if (!snap || !snap.ruzhuOk || !snap.ruzhuFetchedAt) return false
+  const t = Date.parse(String(snap.ruzhuFetchedAt))
+  return Number.isFinite(t) && Date.now() - t < RUZHU_FRESH_MS
+}
+
+async function loadPrevJddj(envId, token) {
+  let local = null
+  try {
+    const data = readJson(getBrowserListFile(), { users: [] })
+    const item = (data.users || []).find(u => u && String(u.id) === String(envId))
+    local = item && item.siteSnapshot && item.siteSnapshot.jddj
+  } catch (_) {
+    local = null
+  }
+  if (local && local.ruzhuOk && local.ruzhuFetchedAt) return local
+  if (!token) return local
+  try {
+    const data = await cloudApiJson(
+      'GET',
+      `/api/environments/${encodeURIComponent(String(envId))}/site-snapshot`,
+      token,
+      undefined,
+      8000
+    )
+    const snap = data && data.siteSnapshot && data.siteSnapshot.jddj
+    return snap || local
+  } catch (_) {
+    return local
+  }
+}
+
+function fillShopPhoneFromSubs(jddj) {
+  if (!jddj || jddj.phone) return jddj
+  const subs = Array.isArray(jddj.subAccounts) ? jddj.subAccounts : []
+  const phone = subs.map(a => a && (a.phone || a.mobile || a.tel)).find(Boolean)
+  if (phone) jddj.phone = String(phone)
+  return jddj
+}
+
+/**
+ * 读已保存的首次登录时间。云端读失败且本地也没有时 known=false，避免用新时间盖掉旧值。
+ */
+async function resolveStoredFirstLoginAt(envId, token) {
+  let localAt = null
+  try {
+    const data = readJson(getBrowserListFile(), { users: [] })
+    const item = (data.users || []).find(u => u && String(u.id) === String(envId))
+    const prev = item && item.siteSnapshot && item.siteSnapshot.jddj
+    if (prev && prev.firstLoginAt) localAt = prev.firstLoginAt
+  } catch (_) {
+    localAt = null
+  }
+  if (!token) return { known: true, firstLoginAt: localAt }
+  try {
+    const data = await cloudApiJson(
+      'GET',
+      `/api/environments/${encodeURIComponent(String(envId))}/site-snapshot`,
+      token,
+      undefined,
+      8000
+    )
+    const prev = data && data.siteSnapshot && data.siteSnapshot.jddj
+    const remoteAt = prev && prev.firstLoginAt ? prev.firstLoginAt : null
+    return { known: true, firstLoginAt: remoteAt || localAt || null }
+  } catch (_) {
+    if (localAt) return { known: true, firstLoginAt: localAt }
+    return { known: false, firstLoginAt: null }
+  }
+}
+
+function applyLoginBookkeeping(jddj, stored, loggedIn) {
+  if (!jddj || typeof jddj !== 'object') return jddj
+  if (stored && stored.firstLoginAt) jddj.firstLoginAt = stored.firstLoginAt
+  const loginDead = /登录失效|未登录|请登录|登录已过期|重新登录/i.test(String(jddj.error || ''))
+  const statusKnown = !!jddj.businessStatus && jddj.businessStatus !== '未知'
+  const sessionOk = jddj.sessionAlive === true || jddj.ok === true
+  const loggedInWithShop = !!loggedIn && !!jddj.shopId
+  if (!loginDead && (statusKnown || sessionOk || loggedInWithShop)) {
+    jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
+    if (stored && stored.known && !jddj.firstLoginAt) {
+      jddj.firstLoginAt = jddj.lastRefreshAt
+    }
+  }
+  fillShopPhoneFromSubs(jddj)
+  return jddj
+}
+
+function snapshotForPersist(jddj) {
+  if (!jddj || typeof jddj !== 'object') return jddj
+  const out = { ...jddj }
+  for (const key of ['phone', 'address', 'firstLoginAt', 'shopName', 'shopId']) {
+    if (out[key] == null || out[key] === '') delete out[key]
+  }
+  return out
+}
+
+function isLoginDead(jddj) {
+  if (!jddj || typeof jddj !== 'object') return false
+  if (jddj.sessionAlive === false) return true
+  return /登录失效|未登录|请登录|登录已过期|重新登录/.test(String(jddj.error || ''))
+}
+
+function packProfileOffThread(workerDir, outputPath) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const worker = new Worker(path.join(__dirname, 'profile-pack-worker.js'), {
+      workerData: { workerDir, outputPath }
+    })
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(value)
+    }
+    worker.once('message', msg => {
+      if (msg && msg.ok) finish(null, msg)
+      else finish(new Error((msg && msg.error) || 'pack failed'))
+    })
+    worker.once('error', err => finish(err))
+    worker.once('exit', code => {
+      if (!settled && code !== 0) finish(new Error(`pack worker exit ${code}`))
+    })
+  })
+}
+
+/**
+ * Cookie 已回写后，整包上传放到后台队列，不挡住下一家启动。
+ */
+function enqueueBackgroundProfileUpload(runtime, envId, workerDir, req) {
+  const id = String(envId)
+  packChain = packChain
+    .then(async () => {
+      await new Promise(r => setTimeout(r, 400))
+      const token = getCloudToken(req)
+      const outDir = profileSync.getSnapshotsDir(id)
+      ensureDir(outDir)
+      const outPath = path.join(outDir, `profile-session-${Date.now()}.zip`)
+      const packed = await packProfileOffThread(workerDir, outPath)
+      if (!token) {
+        warnNative('jddj.profile.pack', {
+          envId: id,
+          skipped: true,
+          reason: 'no-token',
+          background: true,
+          path: packed.path,
+          size: packed.size
+        })
+        return
+      }
+      const meta = await runtime.uploadPackedSnapshot(id, packed.path, req)
+      logNative('jddj.profile.pack', {
+        envId: id,
+        ok: true,
+        background: true,
+        loggedIn: true,
+        path: packed.path,
+        size: packed.size,
+        version: meta && meta.version
+      })
+    })
+    .catch(err => {
+      warnNative('jddj.profile.pack', {
+        envId: id,
+        background: true,
+        error: (err && err.message) || String(err)
+      })
+    })
+}
+
+async function clickLoginSubmit(port, targetId) {
+  await cdpNavigate.cdpEvaluateOn(
+    port,
+    `(function () {
+      var sels = [
+        '#loginsubmit',
+        '#paipaiLoginSubmit',
+        'button[type="submit"]',
+        'input[type="submit"]',
+        '.login-btn',
+        '.btn-login',
+        'a.btn'
+      ];
+      function visible(el) {
+        if (!el) return false;
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      for (var i = 0; i < sels.length; i++) {
+        var list = document.querySelectorAll(sels[i]);
+        for (var j = 0; j < list.length; j++) {
+          if (visible(list[j])) {
+            list[j].click();
+            return true;
+          }
+        }
+      }
+      var nodes = document.querySelectorAll('button, a, input');
+      for (var k = 0; k < nodes.length; k++) {
+        var t = (nodes[k].innerText || nodes[k].value || '').replace(/\\s/g, '');
+        if (t === '登录' && visible(nodes[k])) {
+          nodes[k].click();
+          return true;
+        }
+      }
+      return false;
+    })()`,
+    { timeoutMs: 8000, targetId, preferUrlRe: /login|jddj|jd\.com/i }
+  )
+}
+
+/**
+ * 掉线时用密码库填表并再抓一次。没有可用账号则保持原失败结果。
+ */
+async function recoverLoginIfDead(runtime, port, token, entryUrl, jddj, options = {}) {
+  if (!isLoginDead(jddj)) return jddj
+  const id = String(options.envId || '')
+  let homepage = null
+  try {
+    if (runtime && typeof runtime.refreshWorkerVirtualDat === 'function') {
+      const item = runtime.refreshWorkerVirtualDat(id)
+      homepage = item && item.homepage
+    }
+  } catch (_) {
+    homepage = null
+  }
+  let vault = null
+  try {
+    vault = await passwordVaultInject.maybeInjectPasswordVault({
+      envId: id,
+      port,
+      token,
+      homepage,
+      pageUrl: entryUrl,
+      targetId: options.targetId || undefined
+    })
+  } catch (err) {
+    warnNative('jddj.relogin', {
+      envId: id,
+      error: (err && err.message) || String(err)
+    })
+    return jddj
+  }
+  if (!vault || vault.skipped || !vault.filled) {
+    logNative('jddj.relogin.skip', {
+      envId: id,
+      reason: (vault && vault.reason) || 'not-filled'
+    })
+    return jddj
+  }
+  try {
+    await clickLoginSubmit(port, options.targetId || undefined)
+  } catch (err) {
+    warnNative('jddj.relogin.click', {
+      envId: id,
+      error: (err && err.message) || String(err)
+    })
+  }
+  await new Promise(r => setTimeout(r, 1500))
+  try {
+    const again = await jddjScraper.scrapeJddj(port, {
+      entryUrl,
+      navigateOnce: true,
+      targetId: options.targetId || null,
+      collectMs: options.collectMs,
+      logContext: { runId: options.runId, envId: id }
+    })
+    logNative('jddj.relogin', {
+      envId: id,
+      sessionAlive: !!(again && again.sessionAlive),
+      ok: !!(again && again.ok)
+    })
+    if (again && !again.shopId && jddj && jddj.shopId) {
+      return {
+        ...again,
+        shopId: jddj.shopId,
+        shopIdSource: jddj.shopIdSource || again.shopIdSource
+      }
+    }
+    return again || jddj
+  } catch (err) {
+    warnNative('jddj.relogin.scrape', {
+      envId: id,
+      error: (err && err.message) || String(err)
+    })
+    return jddj
+  }
+}
+
 async function persistCookiesToBackend(envId, cookies, token) {
   if (!token) return { skipped: true, reason: 'no-token' }
   const normalized = (Array.isArray(cookies) ? cookies : [])
     .map(c => normalizeCookieEntry(c))
     .filter(c => c && c.name != null)
+  const revFields = cookieRevFields(readStoredCookieMeta(envId))
   await cloudApiJson(
     'PUT',
     `/api/environments/${encodeURIComponent(String(envId))}`,
     token,
-    { cookie: { mode: 1, value: normalized } }
+    { cookie: { mode: 1, value: normalized, ...revFields } }
   )
   return { ok: true, cookieCount: normalized.length }
 }
@@ -314,12 +633,17 @@ async function syncCookiesFromCdp(envId, port, token, options = {}) {
 
 async function persistSiteSnapshot(envId, jddj, token) {
   if (!token) return { skipped: true, reason: 'no-token' }
-  return cloudApiJson(
-    'PUT',
-    `/api/environments/${encodeURIComponent(String(envId))}/site-snapshot`,
-    token,
-    { jddj }
-  )
+  const body = { jddj: snapshotForPersist(jddj) }
+  const apiPath = `/api/environments/${encodeURIComponent(String(envId))}/site-snapshot`
+  try {
+    return await cloudApiJson('PUT', apiPath, token, body)
+  } catch (err) {
+    warnNative('jddj.api.site-snapshot.retry', {
+      envId: String(envId),
+      error: (err && err.message) || String(err)
+    })
+    return cloudApiJson('PUT', apiPath, token, body)
+  }
 }
 
 /**
@@ -460,18 +784,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       runtime.stopBrowser(id, req).catch(() => {})
     }, sessionTimeoutMs)
 
-    // 3) 打开到家后台
-    const navAt = Date.now()
-    await cdpNavigate.navigateToUrl(port, entryUrl, 20000)
-    await new Promise(r => setTimeout(r, 2000))
-    logNative('jddj.navigate', {
-      runId,
-      envId: id,
-      url: entryUrl,
-      elapsedMs: Date.now() - navAt
-    })
-
-    // 4) Cookie 写回（有 user cookie 才上云）
+    // 3) Cookie 写回（有 user cookie 才上云）。页面只在随后的抓取里打开一次。
     let cookies = []
     try {
       const synced = await syncCookiesFromCdp(id, port, token, { timeoutMs: 15000 })
@@ -501,6 +814,7 @@ async function runSessionJob(runtime, envId, req, options = {}) {
     if (scrape) {
       jddj = await jddjScraper.scrapeJddj(port, {
         entryUrl,
+        navigateOnce: true,
         collectMs: options.collectMs,
         logContext: { runId, envId: id }
       })
@@ -534,6 +848,12 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       } else {
         warnNative('[jddj] shopId missing after scrape+cookie', jddjMeta)
       }
+      jddj = await recoverLoginIfDead(runtime, port, token, entryUrl, jddj, {
+        runId,
+        envId: id,
+        collectMs: options.collectMs
+      })
+
       // 5b) store 启动页且登录+抓取成功 → 访问 ruzhu 获取子账号
       if (
         isStoreJddjEntryUrl(entryUrl) &&
@@ -541,9 +861,17 @@ async function runSessionJob(runtime, envId, req, options = {}) {
         jddj &&
         jddj.ok
       ) {
-        try {
+        const prevJddj = await loadPrevJddj(id, token)
+        if (ruzhuIsFresh(prevJddj)) {
+          logNative('jddj.ruzhu.skip', {
+            runId,
+            envId: id,
+            ruzhuFetchedAt: prevJddj.ruzhuFetchedAt
+          })
+        } else try {
           const ruzhu = await jddjRuzhuScraper.scrapeJddjRuzhu(port, {
             entryUrl: ruzhuSelectors.DEFAULT_RUZHU_URL,
+            navigateOnce: true,
             collectMs: options.ruzhuCollectMs,
             logContext: { runId, envId: id }
           })
@@ -582,14 +910,10 @@ async function runSessionJob(runtime, envId, req, options = {}) {
         }
       }
 
-      // 最近刷新：营业状态已知或账号设置探活成功（sessionAlive）才推进
-      if (jddj && jddj.ok) {
-        const statusKnown =
-          !!jddj.businessStatus && jddj.businessStatus !== '未知'
-        const sessionOk = jddj.sessionAlive === true
-        if (statusKnown || sessionOk) {
-          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
-        }
+      // 登录还在就推进最近刷新；首次登录时间只写一次。明确未登录不覆盖旧时间。
+      if (jddj && typeof jddj === 'object') {
+        const stored = await resolveStoredFirstLoginAt(id, token)
+        jddj = applyLoginBookkeeping(jddj, stored, cookiesResult.loggedIn)
       }
 
       try {
@@ -633,7 +957,6 @@ async function runSessionJob(runtime, envId, req, options = {}) {
         phase: 'before-pack',
         skipProfileUpload: true
       })
-      await new Promise(r => setTimeout(r, 400))
     } catch (stopErr) {
       warnNative('jddj.stop', {
         runId,
@@ -643,51 +966,32 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       })
     }
 
-    try {
-      const workerDir = path.join(getWorkersRoot(), id)
-      const outDir = profileSync.getSnapshotsDir(id)
-      ensureDir(outDir)
-      const outPath = path.join(outDir, `profile-session-${Date.now()}.zip`)
-      const packed = profileSync.packProfile(workerDir, { outputPath: outPath })
-      const loggedIn = !!cookiesResult.loggedIn
-      if (!token) {
-        upload = { ok: false, skipped: true, reason: 'no-token', path: packed.path }
-        warnNative('jddj.profile.pack', {
-          runId,
-          envId: id,
-          skipped: true,
-          reason: 'no-token',
-          loggedIn,
-          path: packed.path,
-          size: packed.size
-        })
-      } else if (!loggedIn) {
-        upload = { ok: false, skipped: true, reason: 'no-user-cookie', path: packed.path }
-        warnNative('jddj.profile.pack', {
-          runId,
-          envId: id,
-          skipped: true,
-          reason: 'no-user-cookie',
-          loggedIn: false,
-          path: packed.path,
-          size: packed.size
-        })
-      } else {
-        const meta = await runtime.uploadPackedSnapshot(id, packed.path, req)
-        upload = { ok: true, meta, path: packed.path, size: packed.size }
-        logNative('jddj.profile.pack', {
-          runId,
-          envId: id,
-          ok: true,
-          loggedIn: true,
-          path: packed.path,
-          size: packed.size,
-          version: meta && meta.version
-        })
-      }
-    } catch (err) {
-      upload = { ok: false, error: (err && err.message) || String(err) }
-      warnNative('jddj.profile.pack', { runId, envId: id, error: upload.error })
+    if (cookiesResult.loggedIn && token) {
+      enqueueBackgroundProfileUpload(runtime, id, path.join(getWorkersRoot(), id), req)
+      upload = { ok: false, skipped: true, reason: 'background' }
+      logNative('jddj.profile.pack', {
+        runId,
+        envId: id,
+        queued: true,
+        reason: 'background'
+      })
+    } else if (!cookiesResult.loggedIn) {
+      upload = { ok: false, skipped: true, reason: 'no-user-cookie' }
+      warnNative('jddj.profile.pack', {
+        runId,
+        envId: id,
+        skipped: true,
+        reason: 'no-user-cookie',
+        loggedIn: false
+      })
+    } else {
+      upload = { ok: false, skipped: true, reason: 'no-token' }
+      warnNative('jddj.profile.pack', {
+        runId,
+        envId: id,
+        skipped: true,
+        reason: 'no-token'
+      })
     }
 
     return {
@@ -807,12 +1111,7 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
     const newTab = await cdpNavigate.openNewTab(port, 'about:blank', { background: true }).catch(() => null)
     tempTabId = (newTab && (newTab.targetId || newTab.id)) || null
 
-    if (tempTabId) {
-      await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId: tempTabId }).catch(() => {})
-      await new Promise(r => setTimeout(r, 1500))
-    }
-
-    // 2) Cookie 同步写回本地与云端
+    // 2) Cookie 同步写回本地与云端。后台标签只在抓取时导航一次。
     let cookies = []
     try {
       const synced = await syncCookiesFromCdp(id, port, token, { timeoutMs: 12000 })
@@ -842,6 +1141,8 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
     if (scrape) {
       jddj = await jddjScraper.scrapeJddj(port, {
         entryUrl,
+        navigateOnce: !!tempTabId,
+        skipNavigate: !tempTabId,
         targetId: tempTabId,
         collectMs: options.collectMs || 10000,
         logContext: { runId, envId: id }
@@ -860,6 +1161,13 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
         }
       }
 
+      jddj = await recoverLoginIfDead(runtime, port, token, entryUrl, jddj, {
+        runId,
+        envId: id,
+        targetId: tempTabId,
+        collectMs: options.collectMs || 10000
+      })
+
       if (
         isStoreJddjEntryUrl(entryUrl) &&
         cookiesResult.loggedIn &&
@@ -867,9 +1175,18 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
         jddj.ok &&
         tempTabId
       ) {
-        try {
+        const prevJddj = await loadPrevJddj(id, token)
+        if (ruzhuIsFresh(prevJddj)) {
+          logNative('jddj.ruzhu.skip', {
+            runId,
+            envId: id,
+            live: true,
+            ruzhuFetchedAt: prevJddj.ruzhuFetchedAt
+          })
+        } else try {
           const ruzhu = await jddjRuzhuScraper.scrapeJddjRuzhu(port, {
             entryUrl: ruzhuSelectors.DEFAULT_RUZHU_URL,
+            navigateOnce: true,
             targetId: tempTabId,
             collectMs: options.ruzhuCollectMs || 8000,
             logContext: { runId, envId: id }
@@ -901,13 +1218,9 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
         }
       }
 
-      if (jddj && jddj.ok) {
-        const statusKnown =
-          !!jddj.businessStatus && jddj.businessStatus !== '未知'
-        const sessionOk = jddj.sessionAlive === true
-        if (statusKnown || sessionOk) {
-          jddj.lastRefreshAt = jddj.fetchedAt || new Date().toISOString()
-        }
+      if (jddj && typeof jddj === 'object') {
+        const stored = await resolveStoredFirstLoginAt(id, token)
+        jddj = applyLoginBookkeeping(jddj, stored, cookiesResult.loggedIn)
       }
 
       try {

@@ -51,8 +51,11 @@
   let lastUpsertKey = ''
   let lastUpsertAt = 0
   let autofillDone = false
+  let vaultFetched = false
+  let autofillInFlight = false
   let emptyVaultHinted = false
   let statusHinted = false
+  let autofillObserver = null
 
   function looksLikeLoginPage() {
     try {
@@ -288,14 +291,27 @@
     )
   }
 
+  function stopAutofillWatch() {
+    vaultFetched = true
+    if (autofillObserver) {
+      try {
+        autofillObserver.disconnect()
+      } catch (_) {
+        /* ignore */
+      }
+      autofillObserver = null
+    }
+  }
+
   function tryAutofill() {
-    if (autofillDone) return
+    if (autofillDone || vaultFetched || autofillInFlight) return
     const origin = pageOrigin()
     if (!origin || origin === 'null') return
     if (!looksLikeLoginPage()) return
     const existing = findCredentials(document)
     if (existing && existing.password && existing.username) {
       autofillDone = true
+      stopAutofillWatch()
       return
     }
     const pwdEl = firstMatch(PWD_SELECTORS)
@@ -304,8 +320,13 @@
       statusHinted = true
       showToast('密码同步：正在尝试自动填充…')
     }
+    // 同一页只问一次密码库。页面一直在改 DOM 时不能每次都打桥。
+    autofillInFlight = true
+    vaultFetched = true
     try {
       chrome.runtime.sendMessage({ type: 'password-sync-fetch', origin: origin }, function (res) {
+        autofillInFlight = false
+        stopAutofillWatch()
         if (chrome.runtime.lastError) {
           showToast('密码同步桥连接失败', true)
           return
@@ -337,12 +358,13 @@
         }
       })
     } catch (_) {
-      /* ignore */
+      autofillInFlight = false
+      stopAutofillWatch()
     }
   }
 
   function scheduleAutofill() {
-    ;[400, 1000, 2000, 4000, 7000, 11000].forEach(function (ms) {
+    ;[400, 1200, 2500].forEach(function (ms) {
       setTimeout(tryAutofill, ms)
     })
   }
@@ -354,10 +376,19 @@
   }
 
   try {
-    const mo = new MutationObserver(function () {
-      if (!autofillDone) tryAutofill()
+    let moTimer = null
+    autofillObserver = new MutationObserver(function () {
+      if (autofillDone || vaultFetched) {
+        stopAutofillWatch()
+        return
+      }
+      if (moTimer) return
+      moTimer = setTimeout(function () {
+        moTimer = null
+        tryAutofill()
+      }, 800)
     })
-    mo.observe(document.documentElement, { childList: true, subtree: true })
+    autofillObserver.observe(document.documentElement, { childList: true, subtree: true })
   } catch (_) {
     /* ignore */
   }

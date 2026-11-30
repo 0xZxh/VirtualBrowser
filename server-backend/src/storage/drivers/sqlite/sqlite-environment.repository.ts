@@ -74,10 +74,7 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
     const limit = Math.max(1, options.limit || 20)
     const desc = options.sortOrder === 'desc'
     const dir = desc ? 'DESC' : 'ASC'
-    const orderSql =
-      options.sortBy === 'createdAt'
-        ? `ORDER BY datetime(created_at) ${dir}, CAST(env_id AS INTEGER) ${dir}, env_id ${dir}`
-        : `ORDER BY CAST(env_id AS INTEGER) ${dir}, env_id ${dir}`
+    const orderSql = this.orderSql(options.sortBy, dir)
     const rows = this.sqlite
       .getDb()
       .prepare(`SELECT * FROM environments ${sql} ${orderSql} LIMIT ? OFFSET ?`)
@@ -276,16 +273,59 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
     }
     const q = filter.q != null ? String(filter.q).trim() : ''
     if (q) {
-      parts.push(
-        `(name LIKE ? OR env_id LIKE ? OR IFNULL(json_extract(payload, '$.siteSnapshot.jddj.shopId'), '') LIKE ?)`
-      )
-      const like = `%${q}%`
-      params.push(like, like, like)
+      const field = String(filter.qField || 'all').trim().toLowerCase()
+      const like = `%${this.escapeLike(q)}%`
+      const shopIdExpr = `CAST(IFNULL(json_extract(payload, '$.siteSnapshot.jddj.shopId'), '') AS TEXT)`
+      const shopNameExpr = `IFNULL(json_extract(payload, '$.siteSnapshot.jddj.shopName'), '')`
+      const clauses: string[] = []
+      const want = (name: string) => field === 'all' || field === name
+      if (want('name')) {
+        clauses.push(`name LIKE ? ESCAPE '\\'`)
+        params.push(like)
+        clauses.push(`${shopNameExpr} LIKE ? ESCAPE '\\'`)
+        params.push(like)
+      }
+      if (want('shop')) {
+        clauses.push(`${shopIdExpr} LIKE ? ESCAPE '\\'`)
+        params.push(like)
+        if (field === 'shop') {
+          clauses.push(`${shopNameExpr} LIKE ? ESCAPE '\\'`)
+          params.push(like)
+        }
+      }
+      if (want('id')) {
+        if (/^\d+$/.test(q)) {
+          clauses.push(`(env_id = ? OR env_id LIKE ? ESCAPE '\\')`)
+          params.push(q, `${q}%`)
+        } else {
+          clauses.push(`env_id LIKE ? ESCAPE '\\'`)
+          params.push(like)
+        }
+      }
+      if (clauses.length) parts.push(`(${clauses.join(' OR ')})`)
     }
     return {
       sql: parts.length ? `WHERE ${parts.join(' AND ')}` : '',
       params
     }
+  }
+
+  private escapeLike(value: string): string {
+    return String(value).replace(/[\\%_]/g, ch => `\\${ch}`)
+  }
+
+  private orderSql(sortBy: string | undefined, dir: string): string {
+    const idOrder = `CAST(env_id AS INTEGER) ${dir}, env_id ${dir}`
+    if (sortBy === 'createdAt') {
+      return `ORDER BY datetime(created_at) ${dir}, ${idOrder}`
+    }
+    if (sortBy === 'name') {
+      return `ORDER BY name COLLATE NOCASE ${dir}, ${idOrder}`
+    }
+    if (sortBy === 'shopId') {
+      return `ORDER BY CAST(IFNULL(json_extract(payload, '$.siteSnapshot.jddj.shopId'), '') AS TEXT) ${dir}, ${idOrder}`
+    }
+    return `ORDER BY ${idOrder}`
   }
 
   private mapRow(row: EnvironmentRow): EnvironmentRecord {

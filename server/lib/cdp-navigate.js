@@ -613,15 +613,51 @@ function matchUrlPatterns(url, patterns) {
  *   navigateUrl?: string,
  *   collectMs?: number,
  *   preferUrlRe?: RegExp,
- *   maxBodies?: number
+ *   maxBodies?: number,
+ *   targetId?: string,
+ *   stopWhen?: (body: string, meta: { url?: string }) => boolean
  * }} [options]
  * @returns {Promise<{ bodies: Array<{ url: string, status: number, mimeType: string, body: string }>, pageUrl: string|null, urls: Array<{ url: string, status: number }> }>}
  */
+function isVirtualWorkerPage(page) {
+  return /virtual-worker|^chrome:/i.test(String((page && page.url) || ''))
+}
+
+/**
+ * 抓包只挂店铺页或新建的后台标签。chrome://virtual-worker 上的 Network 监听收不到到家接口。
+ * @returns {Promise<{ page: object|null, navigated: boolean }>}
+ */
+async function pickNetworkCollectTarget(port, options = {}) {
+  const preferUrlRe = options.preferUrlRe
+  const targetId = options.targetId ? String(options.targetId) : ''
+  const pages = (await listTargets(port)).filter(t => t.type === 'page')
+  if (targetId) {
+    const exact = pages.find(p => String(p.id) === targetId)
+    if (exact && !isVirtualWorkerPage(exact)) return { page: exact, navigated: false }
+  }
+  if (preferUrlRe) {
+    const hit = pages.find(p => preferUrlRe.test(String(p.url || '')) && !isVirtualWorkerPage(p))
+    if (hit) return { page: hit, navigated: false }
+  }
+  // 先开空白标签，等 Network.enable 之后再跳转，避免店铺接口在监听挂上之前就返回。
+  const opened = await openNewTab(port, 'about:blank', { background: true })
+  const id = opened && (opened.targetId || opened.id)
+  if (!id) return { page: null, navigated: false }
+  let created = null
+  for (let i = 0; i < 5 && !created; i++) {
+    await sleep(200)
+    const again = (await listTargets(port)).filter(t => t.type === 'page')
+    created = again.find(t => String(t.id) === String(id) && !isVirtualWorkerPage(t)) || null
+  }
+  return { page: created, navigated: false }
+}
+
 async function collectNetworkResponses(port, options = {}) {
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 12000
   const maxBodies = options.maxBodies != null ? Number(options.maxBodies) : 40
   await waitForCdpReady(port, 15000)
-  const preferred = await pickPageTarget(port, options.preferUrlRe, options.targetId)
+  const picked = await pickNetworkCollectTarget(port, options)
+  const preferred = picked && picked.page
   if (!preferred || !preferred.webSocketDebuggerUrl) {
     throw new Error('CDP: no page target for network intercept')
   }
@@ -631,6 +667,7 @@ async function collectNetworkResponses(port, options = {}) {
   const urls = []
   const seen = new Set()
   const pendingFetch = new Set()
+  let stopEarly = false
 
   try {
     await session.send('Network.enable', {})
@@ -665,20 +702,28 @@ async function collectNetworkResponses(port, options = {}) {
               mimeType: response.mimeType || '',
               body
             })
+            if (!stopEarly && typeof options.stopWhen === 'function') {
+              try {
+                if (options.stopWhen(body, { url: response.url })) stopEarly = true
+              } catch (_) {
+                // 判定失败则继续等到 collectMs
+              }
+            }
           })
           .catch(() => {})
           .finally(() => pendingFetch.delete(requestId))
       }, 200)
     })
 
-    if (options.navigateUrl) {
+    if (options.navigateUrl && !(picked && picked.navigated)) {
       await session.send('Page.navigate', { url: options.navigateUrl })
     }
 
     const started = Date.now()
     while (Date.now() - started < collectMs) {
+      if (stopEarly && pendingFetch.size === 0) break
       if (bodies.length >= maxBodies && pendingFetch.size === 0) break
-      await sleep(300)
+      await sleep(200)
     }
     // drain in-flight body fetches briefly
     const drainUntil = Date.now() + 2000
@@ -686,7 +731,8 @@ async function collectNetworkResponses(port, options = {}) {
       await sleep(100)
     }
 
-    return { bodies, pageUrl: preferred.url || null, urls }
+    const pageUrl = options.navigateUrl || preferred.url || null
+    return { bodies, pageUrl, urls }
   } finally {
     session.close()
   }

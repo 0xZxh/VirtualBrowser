@@ -1,8 +1,9 @@
 /**
  * 到家自动刷新调度（模块级单例）：
  * - 不依赖浏览器列表页 mounted，离开列表页也不 clearInterval
- * - tick 用摘要分页拉取开启自动刷新的环境，避免全量 Cookie
- * - 单环境失败/超时继续下一店；整轮超时强制释放锁
+ * - tick 按页拉取摘要，收集开启自动刷新的店后从上次游标续刷，绕回前面
+ * - 一轮最多 30 家或 20 分钟，然后放开 running，下一轮从游标接着走
+ * - 单店失败只记日志并继续下一家
  */
 import store from '@/store'
 import {
@@ -10,14 +11,99 @@ import {
   ensureEnvInBridge,
   getBrowserListPage,
   getGlobalData,
-  runJddjFetch
+  runJddjFetch,
+  setGlobalData
 } from '@/api/native'
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000
-const ENV_REFRESH_TIMEOUT_MS = 130000
+const ENV_REFRESH_TIMEOUT_MS = 400000
 const PAGE_LIMIT = 20
 const LIST_TIMEOUT_MS = 60000
-const CURSOR_KEY = 'vb.jddj.scheduleCursor'
+const CURSOR_KEY = 'jddjScheduleCursor'
+const BATCH_LIMIT = 30
+const BATCH_BUDGET_MS = 20 * 60 * 1000
+
+/** 本进程内游标，全局配置写失败时仍能续刷 */
+let memoryCursor = null
+
+/** 刚抓到的店铺字段。摘要里还是空时，用它补店名、电话、地址和首次登录。 */
+const jddjOverlay = new Map()
+const OVERLAY_STORAGE_KEY = 'vb.jddj.overlay'
+
+const OVERLAY_KEYS = [
+  'shopName',
+  'shopId',
+  'phone',
+  'address',
+  'firstLoginAt',
+  'lastRefreshAt',
+  'businessStatus',
+  'sessionAlive',
+  'ok',
+  'fetchedAt'
+]
+
+function loadJddjOverlay() {
+  try {
+    if (typeof localStorage === 'undefined') return
+    const raw = JSON.parse(localStorage.getItem(OVERLAY_STORAGE_KEY) || '{}')
+    if (!raw || typeof raw !== 'object') return
+    for (const [id, value] of Object.entries(raw)) {
+      if (value && typeof value === 'object') jddjOverlay.set(String(id), value)
+    }
+  } catch (_) {
+    // 坏掉的本地缓存不影响列表
+  }
+}
+
+function saveJddjOverlay() {
+  try {
+    if (typeof localStorage === 'undefined') return
+    const raw = {}
+    for (const [id, value] of jddjOverlay) raw[id] = value
+    localStorage.setItem(OVERLAY_STORAGE_KEY, JSON.stringify(raw))
+  } catch (_) {
+    // 配额满了就只留在内存
+  }
+}
+
+loadJddjOverlay()
+
+export function rememberJddjOverlay(envId, jddj) {
+  const id = String(envId || '')
+  if (!id || !jddj || typeof jddj !== 'object') return
+  const prev = jddjOverlay.get(id) || {}
+  const next = { ...prev }
+  let changed = false
+  for (const key of OVERLAY_KEYS) {
+    const value = jddj[key]
+    if (value == null || value === '') continue
+    if (next[key] === value) continue
+    next[key] = value
+    changed = true
+  }
+  if (!Object.keys(next).length) return
+  if (!changed && jddjOverlay.has(id)) return
+  jddjOverlay.set(id, next)
+  saveJddjOverlay()
+}
+
+export function applyJddjOverlayToItems(items) {
+  if (!Array.isArray(items) || !jddjOverlay.size) return items
+  for (const row of items) {
+    const extra = jddjOverlay.get(String(row && row.id))
+    if (!extra) continue
+    const prev = (row.siteSnapshot && row.siteSnapshot.jddj) || {}
+    const merged = { ...prev }
+    for (const key of OVERLAY_KEYS) {
+      if ((merged[key] == null || merged[key] === '') && extra[key] != null && extra[key] !== '') {
+        merged[key] = extra[key]
+      }
+    }
+    row.siteSnapshot = { ...(row.siteSnapshot || {}), jddj: merged }
+  }
+  return items
+}
 
 let timer = null
 let initialTickTimer = null
@@ -30,16 +116,34 @@ let unsubPower = null
 
 const listeners = new Set()
 
+function readCachedRoles() {
+  try {
+    const cached = JSON.parse(localStorage.getItem('vb_user_roles') || '[]')
+    return Array.isArray(cached) ? cached : []
+  } catch (_) {
+    return []
+  }
+}
+
+function rolesKnown() {
+  const roles = (store.getters && store.getters.roles) || []
+  if (roles.length) return true
+  return readCachedRoles().length > 0
+}
+
 function isAdmin() {
   const roles = (store.getters && store.getters.roles) || []
   if (roles.includes('admin')) return true
+  return readCachedRoles().includes('admin')
+}
+
+async function manualBrowserOpen() {
   try {
-    const cached = JSON.parse(localStorage.getItem('vb_user_roles') || '[]')
-    if (Array.isArray(cached) && cached.includes('admin')) return true
+    const res = await chromeSend('hasManualBrowser')
+    return !!(res && res.open)
   } catch (_) {
-    // ignore
+    return false
   }
-  return false
 }
 
 function appendNativeLog(level, message, meta) {
@@ -89,47 +193,100 @@ function withTimeout(promise, ms, label) {
   })
 }
 
-function loadCursor() {
-  try {
-    return String(localStorage.getItem(CURSOR_KEY) || '').trim()
-  } catch (_) {
-    return ''
-  }
-}
-
-function saveCursor(id) {
-  try {
-    if (!id) localStorage.removeItem(CURSOR_KEY)
-    else localStorage.setItem(CURSOR_KEY, String(id))
-  } catch (_) {
-    //
-  }
-}
-
-function idNum(id) {
-  const n = Number(id)
-  return Number.isFinite(n) ? n : NaN
-}
-
-/** a 的数字 id 是否严格小于 b（倒序续刷：下一店要比游标更小） */
-function idLess(a, b) {
-  const na = idNum(a)
-  const nb = idNum(b)
-  if (Number.isFinite(na) && Number.isFinite(nb)) return na < nb
-  return String(a) < String(b)
-}
-
-async function loadSchedulePage(query) {
+async function loadSchedulePage(page) {
   return getBrowserListPage({
-    page: query.page || 1,
+    page,
     limit: PAGE_LIMIT,
     sortBy: 'id',
     sortOrder: 'desc',
     view: 'summary',
     skipBridgeSync: true,
-    timeout: LIST_TIMEOUT_MS,
-    beforeId: query.beforeId || undefined
+    timeout: LIST_TIMEOUT_MS
   })
+}
+
+async function loadCursor() {
+  try {
+    const g = await getGlobalData()
+    if (g && g[CURSOR_KEY]) {
+      memoryCursor = String(g[CURSOR_KEY])
+    }
+  } catch (_) {
+    // 用内存游标
+  }
+  return memoryCursor
+}
+
+async function saveCursor(envId) {
+  const id = String(envId || '')
+  if (!id) return
+  memoryCursor = id
+  try {
+    await setGlobalData(CURSOR_KEY, id)
+  } catch (err) {
+    appendNativeLog('WARN', 'jddj.schedule.cursor', {
+      envId: id,
+      error: err && err.message ? err.message : String(err)
+    })
+  }
+}
+
+/**
+ * 从上次完成的店之后开始，刷到末尾再绕回前面（含游标那一家，每轮每家一次）。
+ */
+function orderFromCursor(envs, cursorId) {
+  const cursor = cursorId ? String(cursorId) : ''
+  if (!cursor) return envs
+  const idx = envs.findIndex(env => String(env && env.id) === cursor)
+  if (idx < 0) return envs
+  return envs.slice(idx + 1).concat(envs.slice(0, idx + 1))
+}
+
+/**
+ * 按页收集开启自动刷新的店。某一页失败只重试该页，不把后面整段丢掉。
+ */
+async function collectEnabledEnvs() {
+  const envs = []
+  const seen = new Set()
+  let page = 1
+  while (page <= 500) {
+    let result = null
+    let lastErr = null
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        result = await loadSchedulePage(page)
+        lastErr = null
+        break
+      } catch (err) {
+        lastErr = err
+        appendNativeLog('WARN', 'jddj.schedule.page', {
+          page,
+          attempt,
+          error: err && err.message ? err.message : String(err)
+        })
+      }
+    }
+    if (!result) {
+      appendNativeLog('WARN', 'jddj.schedule.page.skip', {
+        page,
+        error: lastErr && lastErr.message ? lastErr.message : String(lastErr || '')
+      })
+      page += 1
+      continue
+    }
+    const items = (result && result.items) || []
+    if (!items.length) break
+    for (const env of items) {
+      const envId = String(env && env.id)
+      if (!envId || seen.has(envId)) continue
+      seen.add(envId)
+      if (!isJddjAutoEnabled(env)) continue
+      envs.push(env)
+    }
+    if (items.length < PAGE_LIMIT) break
+    page += 1
+  }
+  return envs
 }
 
 async function refreshOneEnv(env, index, total) {
@@ -141,6 +298,7 @@ async function refreshOneEnv(env, index, total) {
     const result = await withTimeout(runJddjFetch(envId), ENV_REFRESH_TIMEOUT_MS, `jddj ${envId}`)
     const snap =
       (result && result.jddj) || (result && result.siteSnapshot && result.siteSnapshot.jddj) || null
+    if (snap) rememberJddjOverlay(envId, snap)
     const ok = !(snap && snap.ok === false)
     emit('env-refreshed', { envId, result, ok, index, total })
     return { envId, ok, result, snap }
@@ -182,6 +340,10 @@ export function stopJddjSchedule() {
 }
 
 export async function startJddjSchedule(options = {}) {
+  if (!rolesKnown()) {
+    appendNativeLog('INFO', 'jddj.schedule.skip', { reason: 'roles-pending' })
+    return { started: false, reason: 'roles-pending' }
+  }
   if (!isAdmin()) {
     stopJddjSchedule()
     appendNativeLog('INFO', 'jddj.schedule.skip', { reason: 'not-admin' })
@@ -193,7 +355,8 @@ export async function startJddjSchedule(options = {}) {
     try {
       globalData = await getGlobalData()
     } catch {
-      globalData = {}
+      appendNativeLog('INFO', 'jddj.schedule.skip', { reason: 'global-data-pending' })
+      return { started: false, reason: 'global-data-pending' }
     }
   }
   if (globalData.jddjRefreshLeader !== true) {
@@ -282,17 +445,14 @@ export async function runJddjScheduleTick(options = {}) {
     return { skipped: true, reason: 'global-data' }
   }
 
-  const maxRoundMs = Math.max(intervalMs * 2, ENV_REFRESH_TIMEOUT_MS * 3)
+  // 一整轮要刷完所有店，可能超过刷新间隔。进行中的轮次不能被下一轮打断，否则两家会抢同一个浏览器。
   if (running) {
-    if (options.force || Date.now() - runningSince > maxRoundMs) {
-      appendNativeLog('WARN', 'jddj.schedule.lock.force-release', {
-        heldMs: Date.now() - runningSince,
-        maxRoundMs
-      })
-      running = false
-    } else {
-      return { skipped: true, reason: 'busy' }
-    }
+    appendNativeLog('INFO', 'jddj.schedule.tick.skip', {
+      reason: 'busy',
+      heldMs: Date.now() - runningSince,
+      force: !!options.force
+    })
+    return { skipped: true, reason: 'busy' }
   }
 
   running = true
@@ -300,126 +460,83 @@ export async function runJddjScheduleTick(options = {}) {
   const startedAt = Date.now()
   let ok = 0
   let fail = 0
+  let enabledCount = 0
+  let yielded = null
   const seen = new Set()
-  // 本轮时间预算：留出下一轮间隔，但至少够刷完一家。到点记下游标，下轮接着刷，不再每次从最老的店重来。
-  const budgetMs = Math.max(ENV_REFRESH_TIMEOUT_MS + 20000, Math.floor(intervalMs * 0.85))
 
   try {
-    let cursor = loadCursor()
-    let useBeforeId = !!cursor
-    let page = 1
-    let wrapped = false
-    let listFailures = 0
-    let idx = 0
-    appendNativeLog('INFO', 'jddj.schedule.tick', {
-      cursor: cursor || null,
-      nextExpectedAt: nextAt,
-      budgetMs
-    })
-    emit('tick', { cursor: cursor || null, nextAt, budgetMs })
+    if (await manualBrowserOpen()) {
+      yielded = 'manual-browser'
+      appendNativeLog('INFO', 'jddj.schedule.tick.yield', { reason: yielded })
+      return { skipped: true, reason: yielded }
+    }
 
-    for (let step = 0; step < 500; step += 1) {
-      if (ok + fail > 0 && Date.now() - startedAt > budgetMs) {
-        appendNativeLog('INFO', 'jddj.schedule.tick.budget', {
-          elapsedMs: Date.now() - startedAt,
-          ok,
-          fail,
-          cursor: cursor || null
+    const cursor = await loadCursor()
+    appendNativeLog('INFO', 'jddj.schedule.tick', {
+      nextExpectedAt: nextAt,
+      cursor: cursor || null
+    })
+
+    const enabled = await collectEnabledEnvs()
+    const ordered = orderFromCursor(enabled, cursor)
+    enabledCount = ordered.length
+    const batchTotal = Math.min(BATCH_LIMIT, ordered.length)
+    emit('tick', { nextAt, enabledCount, batchTotal })
+
+    // 从上次完成的店之后走；一轮封顶，避免一次占住进程数小时。
+    let index = 0
+    for (const env of ordered) {
+      if (index >= BATCH_LIMIT || Date.now() - startedAt >= BATCH_BUDGET_MS) {
+        appendNativeLog('INFO', 'jddj.schedule.tick.batch', {
+          done: index,
+          enabledCount,
+          elapsedMs: Date.now() - startedAt
         })
         break
       }
-
-      let result
-      try {
-        result = await loadSchedulePage({
-          page: useBeforeId ? 1 : page,
-          beforeId: useBeforeId ? cursor : undefined
+      if (await manualBrowserOpen()) {
+        yielded = 'manual-browser'
+        appendNativeLog('INFO', 'jddj.schedule.tick.yield', {
+          reason: yielded,
+          done: index
         })
-        listFailures = 0
+        break
+      }
+      const envId = String(env && env.id)
+      if (!envId || seen.has(envId)) continue
+      seen.add(envId)
+      index += 1
+      try {
+        const r = await refreshOneEnv(env, index, batchTotal)
+        if (r.ok) ok++
+        else fail++
       } catch (err) {
-        listFailures += 1
-        appendNativeLog('WARN', 'jddj.schedule.page', {
-          page: useBeforeId ? 1 : page,
-          beforeId: useBeforeId ? cursor : null,
+        fail++
+        appendNativeLog('WARN', 'jddj.schedule.env', {
+          envId,
           error: err && err.message ? err.message : String(err)
         })
-        if (listFailures >= 2) break
-        continue
       }
-
-      const items = (result && result.items) || []
-      if (!items.length) {
-        if (!wrapped) {
-          wrapped = true
-          cursor = ''
-          saveCursor('')
-          useBeforeId = false
-          page = 1
-          if (ok + fail > 0) break
-          continue
-        }
-        break
-      }
-
-      const firstId = String(items[0].id)
-      if (useBeforeId && cursor && !idLess(firstId, cursor)) {
-        appendNativeLog('INFO', 'jddj.schedule.beforeId.fallback', { cursor, firstId })
-        useBeforeId = false
-        page = 1
-        continue
-      }
-
-      let stopRound = false
-      for (const env of items) {
-        if (ok + fail > 0 && Date.now() - startedAt > budgetMs) {
-          stopRound = true
-          break
-        }
-        const envId = String(env.id)
-        if (cursor && !idLess(envId, cursor) && !useBeforeId) continue
-        if (seen.has(envId)) continue
-        seen.add(envId)
-        cursor = envId
-        saveCursor(envId)
-        if (!isJddjAutoEnabled(env)) continue
-        idx += 1
-        try {
-          const r = await refreshOneEnv(env, idx, 0)
-          if (r.ok) ok++
-          else fail++
-        } catch (err) {
-          fail++
-          appendNativeLog('WARN', 'jddj.schedule.env', {
-            envId,
-            error: err && err.message ? err.message : String(err)
-          })
-        }
-      }
-      if (stopRound) break
-
-      if (items.length < PAGE_LIMIT) {
-        if (!wrapped) {
-          wrapped = true
-          cursor = ''
-          saveCursor('')
-          useBeforeId = false
-          page = 1
-          if (ok + fail > 0) break
-          continue
-        }
-        break
-      }
-      if (!useBeforeId) page += 1
+      await saveCursor(envId)
     }
   } finally {
     currentProgress = null
     appendNativeLog('INFO', 'jddj.schedule.tick.end', {
       ok,
       fail,
+      enabledCount,
+      yielded,
       elapsedMs: Date.now() - startedAt,
       nextExpectedAt: nextAt
     })
-    emit('tick-end', { ok, fail, elapsedMs: Date.now() - startedAt, nextAt })
+    emit('tick-end', {
+      ok,
+      fail,
+      enabledCount,
+      yielded,
+      elapsedMs: Date.now() - startedAt,
+      nextAt
+    })
     running = false
   }
 

@@ -121,11 +121,57 @@ function buildCookieExcelTemplateBuffer() {
   return XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
 }
 
+const SHOP_EXPORT_HEADERS = [
+  '环境ID',
+  '环境名称',
+  '店名',
+  '门店ID',
+  '电话',
+  '地址',
+  '营业状态',
+  '首次登录时间',
+  '最近刷新'
+]
+
+/** 店铺字段表格。rows: { id, name, shopName, shopId, phone, address, businessStatus, firstLoginAt, lastRefreshAt } */
+function buildJddjShopExportBuffer(rows) {
+  const aoa = [SHOP_EXPORT_HEADERS]
+  for (const row of rows || []) {
+    aoa.push([
+      row && row.id != null ? row.id : '',
+      (row && row.name) || '',
+      (row && row.shopName) || '',
+      (row && row.shopId) || '',
+      (row && row.phone) || '',
+      (row && row.address) || '',
+      (row && row.businessStatus) || '',
+      (row && row.firstLoginAt) || '',
+      (row && row.lastRefreshAt) || ''
+    ])
+  }
+  const ws = XLSX.utils.aoa_to_sheet(aoa)
+  ws['!cols'] = [
+    { wch: 12 },
+    { wch: 18 },
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 36 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 22 }
+  ]
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, ws, '店铺')
+  return XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+}
+
 module.exports = {
   HEADER_SHOP_NAME,
   HEADER_COOKIE,
   HEADER_HOMEPAGE,
   REQUIRED_HEADERS,
   readExcelCookieRows,
-  buildCookieExcelTemplateBuffer
+  buildCookieExcelTemplateBuffer,
+  buildJddjShopExportBuffer
 }

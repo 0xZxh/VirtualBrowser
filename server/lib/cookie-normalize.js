@@ -209,6 +209,26 @@ function toCdpCookieParams(cookie) {
   return params
 }
 
+/**
+ * 稳定指纹：保存 Cookie 时写入 cookie.rev，挂机用来判断要不要重新注入。
+ * 不用 Node crypto，浏览器打包也能跑。
+ */
+function fingerprintCookies(value) {
+  const list = (Array.isArray(value) ? value : [])
+    .map(c =>
+      [c && c.name, c && c.domain, c && c.path, c && c.value]
+        .map(part => String(part == null ? '' : part))
+        .join('\t')
+    )
+    .sort()
+    .join('\n')
+  let hash = 5381
+  for (let i = 0; i < list.length; i++) {
+    hash = ((hash << 5) + hash + list.charCodeAt(i)) >>> 0
+  }
+  return hash.toString(16)
+}
+
 function formatCdpCookieError(params, detail) {
   const name = (params && params.name) || '?'
   const parts = [
@@ -228,6 +248,7 @@ module.exports = {
   normalizeSameSite,
   normalizeCookieEntry,
   normalizeCookieList,
+  fingerprintCookies,
   toCdpCookieParams,
   formatCdpCookieError
 }

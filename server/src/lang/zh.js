@@ -53,7 +53,13 @@ export default {
     name: '名称',
     browser: '浏览器',
     name_placeholder: '请输入浏览器名称',
-    search_placeholder: '名称 / ID / 门店ID',
+    search_placeholder: '名称 / ID / 门店',
+    searchFieldAll: '全部',
+    searchFieldShop: '门店',
+    searchFieldName: '名称',
+    searchPlaceholderId: '环境 ID',
+    searchPlaceholderShop: '门店 ID 或店名',
+    searchPlaceholderName: '环境名称或店名',
     group: '选择分组',
     owner: '归属用户',
     members: '成员',
@@ -146,6 +152,7 @@ export default {
     jddjSubAccountStatus: '状态',
     jddjDuplicateShopId: '重复',
     lastRefresh: '最近刷新',
+    jddjFirstLogin: '首次登录',
     cloudSyncNotJddjHint:
       '云同步仅表示本机与云端 profile 版本，不能说明到家是否掉线；跨机账号请用内置密码同步插件（页面「录入账号」）。',
     jddjScheduleHint:

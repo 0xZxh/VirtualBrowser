@@ -197,7 +197,21 @@ function notifyBrowserExited(envId, info) {
   }
 }
 
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  // 第二实例不能走 quit：before-quit 会清扫内核，把已经打开的那套浏览器一起杀掉
+  app.exit(0)
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
+}
+
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
   const clientConfig = readClientConfig()
   if (clientConfig.cloudApiBase) {
     process.env.CLOUD_API_BASE = String(clientConfig.cloudApiBase).replace(/\/$/, '')
@@ -247,6 +261,7 @@ app.on('window-all-closed', () => {
 
 // 退出管理端时清扫指纹内核树，避免任务管理器里残留 Virtual Browser
 app.on('before-quit', () => {
+  if (!hasSingleInstanceLock) return
   try {
     if (typeof nativeRuntime.stopAllBrowsers === 'function') {
       const result = nativeRuntime.stopAllBrowsers()

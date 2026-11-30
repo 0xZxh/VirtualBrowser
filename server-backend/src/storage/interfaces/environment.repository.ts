@@ -7,8 +7,10 @@ export type EnvironmentListFilter = {
   accessibleBy?: string
   /** Exact group name; empty/undefined = all.「默认分组」also matches empty group. */
   group?: string
-  /** Match name, envId, or jddj shopId (substring) */
+  /** 按 qField 匹配环境 ID、门店或名称 */
   q?: string
+  /** all | id | shop | name */
+  qField?: string
   /** Exact match on payload.siteSnapshot.jddj.shopId */
   shopId?: string
   /** 仅返回数字 envId 小于该值的记录（配合 id 倒序，供自动刷新续刷） */
@@ -19,7 +21,7 @@ export type EnvironmentPageOptions = {
   skip: number
   limit: number
   /** Default: id */
-  sortBy?: 'id' | 'createdAt'
+  sortBy?: 'id' | 'createdAt' | 'name' | 'shopId'
   /** Default: asc */
   sortOrder?: 'asc' | 'desc'
 }

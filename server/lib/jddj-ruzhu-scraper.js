@@ -243,40 +243,60 @@ function buildDomEvalScript() {
   })()`
 }
 
+function bodyHasSubAccounts(body, url) {
+  const href = String(url || '')
+  const text = String(body || '')
+  if (text.length < 20) return false
+  if (!/getSettleStatus|accountList|subAccount|sub-account|loginName|子账号/i.test(href + text)) {
+    return false
+  }
+  try {
+    const rows = extractSubAccountsFromJson(JSON.parse(text), href)
+    return Array.isArray(rows) && rows.length > 0
+  } catch (_) {
+    return false
+  }
+}
+
 /**
  * @param {number} port CDP debugging port
- * @param {{ entryUrl?: string, collectMs?: number, logContext?: { runId?: string, envId?: string } }} [options]
+ * @param {{ entryUrl?: string, collectMs?: number, navigateOnce?: boolean, skipNavigate?: boolean, targetId?: string, logContext?: { runId?: string, envId?: string } }} [options]
  */
 async function scrapeJddjRuzhu(port, options = {}) {
   const entryUrl = String(options.entryUrl || selectors.DEFAULT_RUZHU_URL).trim()
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 12000
   const logCtx = options.logContext && typeof options.logContext === 'object' ? options.logContext : {}
   const targetId = options.targetId || null
+  const navigateOnce = !!options.navigateOnce
+  const skipNavigate = !!options.skipNavigate
   const fetchedAt = new Date().toISOString()
   let subAccounts = []
 
   try {
     await cdpNavigate.waitForCdpReady(port, 15000)
-    const navAt = Date.now()
-    await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
-    await new Promise(r => setTimeout(r, 1500))
-    logNative('jddj.ruzhu.navigate', {
-      runId: logCtx.runId || null,
-      envId: logCtx.envId || null,
-      url: entryUrl,
-      elapsedMs: Date.now() - navAt
-    })
+    if (!skipNavigate && !navigateOnce) {
+      const navAt = Date.now()
+      await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
+      await new Promise(r => setTimeout(r, 1500))
+      logNative('jddj.ruzhu.navigate', {
+        runId: logCtx.runId || null,
+        envId: logCtx.envId || null,
+        url: entryUrl,
+        elapsedMs: Date.now() - navAt
+      })
+    }
 
     let net = { bodies: [], urls: [] }
     let parsedBodies = 0
     try {
       net = await cdpNavigate.collectNetworkResponses(port, {
         urlPatterns: selectors.XHR_URL_PATTERNS,
-        navigateUrl: entryUrl,
+        navigateUrl: skipNavigate ? undefined : entryUrl,
         collectMs,
         preferUrlRe: /sff\.jddj\.com|ruzhu\.jddj\.com|jddj\.com/i,
         maxBodies: 40,
-        targetId
+        targetId,
+        stopWhen: (body, meta) => bodyHasSubAccounts(body, meta && meta.url)
       })
       logNative('jddj.ruzhu.network', {
         runId: logCtx.runId || null,

@@ -11,6 +11,8 @@ function emptyResult(partial = {}) {
     shopName: null,
     shopId: null,
     shopIdSource: null,
+    phone: null,
+    address: null,
     businessStatus: '未知',
     orders: [],
     fetchedAt: new Date().toISOString(),
@@ -127,6 +129,8 @@ function extractFromJsonPayload(data) {
     shopName: null,
     shopId: null,
     shopIdSource: null,
+    phone: null,
+    address: null,
     businessStatus: null,
     orders: []
   }
@@ -174,6 +178,36 @@ function extractFromJsonPayload(data) {
       )
       if (st) out.businessStatus = normalizeBusinessStatus(st)
     }
+    const storeish = !!(
+      obj.shopId ||
+      obj.storeId ||
+      obj.stationNo ||
+      obj.stationId ||
+      obj.shopName ||
+      obj.storeName ||
+      obj.stationName
+    )
+    if (!out.phone && storeish) {
+      out.phone = pickString(
+        obj.phone,
+        obj.mobile,
+        obj.tel,
+        obj.telephone,
+        obj.contactPhone,
+        obj.storePhone,
+        obj.shopPhone
+      )
+    }
+    if (!out.address) {
+      out.address = pickString(
+        obj.storeAddress,
+        obj.shopAddress,
+        obj.stationAddress,
+        obj.detailAddress,
+        obj.fullAddress
+      )
+      if (!out.address && storeish) out.address = pickString(obj.address, obj.addr)
+    }
     const rows = asArray(obj)
     if (rows.length && !out.orders.length) {
       const mapped = rows.map(mapOrderRow).filter(Boolean)
@@ -219,6 +253,8 @@ function mergeExtract(target, part, options = {}) {
   const preferPartShopId = options.preferPartShopId === true
   const preferPartBusinessStatus = options.preferPartBusinessStatus === true
   if (part.shopName && !target.shopName) target.shopName = part.shopName
+  if (part.phone && !target.phone) target.phone = part.phone
+  if (part.address && !target.address) target.address = part.address
   if (part.shopId) {
     if (preferPartShopId || !target.shopId) {
       target.shopId = part.shopId
@@ -342,6 +378,44 @@ function buildDomEvalScript() {
     var shopName=firstShopName(${shopSels});
     var businessStatus=firstStatus(${statusSels}) || headerStatusFallback();
     var lsShopName=null;
+    var phone='';
+    var address='';
+    function infoName(info, depth){
+      var d=depth||0;
+      if(!info || typeof info!=='object' || d>2) return '';
+      var keys=['shopName','storeName','stationName','venderName','merchantName','orgName','name'];
+      for(var ni=0;ni<keys.length;ni++){
+        var sn=String(info[keys[ni]]||'').trim();
+        if(sn && sn.length>=2 && !/休息中|营业中|开业|打烊|暂停营业/.test(sn)) return sn;
+      }
+      if(info.shop && typeof info.shop==='object'){
+        var nested=infoName(info.shop, d+1);
+        if(nested) return nested;
+      }
+      if(info.store && typeof info.store==='object'){
+        var nestedStore=infoName(info.store, d+1);
+        if(nestedStore) return nestedStore;
+      }
+      return '';
+    }
+    function infoPhone(info){
+      if(!info || typeof info!=='object') return '';
+      var keys=['phone','mobile','tel','telephone','contactPhone','storePhone','shopPhone'];
+      for(var pi=0;pi<keys.length;pi++){
+        var pv=String(info[keys[pi]]||'').trim();
+        if(pv) return pv;
+      }
+      return '';
+    }
+    function infoAddress(info){
+      if(!info || typeof info!=='object') return '';
+      var keys=['storeAddress','shopAddress','stationAddress','detailAddress','fullAddress','address','addr'];
+      for(var ai=0;ai<keys.length;ai++){
+        var av=String(info[keys[ai]]||'').trim();
+        if(av) return av;
+      }
+      return '';
+    }
     try{
       var raw=localStorage.getItem('shopInfo');
       if(raw){
@@ -354,8 +428,10 @@ function buildDomEvalScript() {
               shopIdSource='localStorage:shopInfo';
             }
           }
-          var sn=String(info.shopName||info.storeName||info.stationName||'').trim();
+          var sn=infoName(info);
           if(sn) lsShopName=sn;
+          if(!phone) phone=infoPhone(info);
+          if(!address) address=infoAddress(info);
           if(!businessStatus){
             var st=String(info.shopStatus!=null?info.shopStatus:(info.businessStatus||'')).trim();
             if(st==='0') businessStatus='营业中';
@@ -367,6 +443,14 @@ function buildDomEvalScript() {
       }
     }catch(e){}
     if(!shopName && lsShopName) shopName=lsShopName;
+    if(!phone){
+      var phoneEl=document.querySelector('[class*="store-phone"],[class*="shop-phone"],[class*="contact-phone"]');
+      phone=textOf(phoneEl);
+    }
+    if(!address){
+      var addrEl=document.querySelector('[class*="store-address"],[class*="shop-address"],[class*="store-addr"],[class*="station-address"]');
+      address=textOf(addrEl);
+    }
     var orders=[];
     var orderSels=${orderSels};
     for(var oi=0;oi<orderSels.length;oi++){
@@ -400,6 +484,8 @@ function buildDomEvalScript() {
       shopName: shopName||null,
       shopId: shopId,
       shopIdSource: shopIdSource,
+      phone: phone||null,
+      address: address||null,
       businessStatus: businessStatus||null,
       orders: orders,
       looksLogin: looksLogin,
@@ -494,47 +580,71 @@ async function probeAccountSetting(port, logCtx = {}, targetId = null) {
   return dom
 }
 
+function bodyHasShopSignal(body) {
+  if (!body || String(body).length < 20) return false
+  if (!/shopId|storeId|stationNo|stationId|venderId|businessStatus|营业/.test(String(body))) {
+    return false
+  }
+  try {
+    const part = extractFromJsonPayload(JSON.parse(body))
+    return !!(
+      part.shopId ||
+      (part.businessStatus && part.businessStatus !== '未知') ||
+      (part.orders && part.orders.length)
+    )
+  } catch (_) {
+    return false
+  }
+}
+
 /**
  * @param {number} port CDP debugging port
- * @param {{ entryUrl?: string, collectMs?: number, logContext?: { runId?: string, envId?: string } }} [options]
+ * @param {{ entryUrl?: string, collectMs?: number, navigateOnce?: boolean, skipNavigate?: boolean, targetId?: string, logContext?: { runId?: string, envId?: string } }} [options]
  */
 async function scrapeJddj(port, options = {}) {
   const entryUrl = String(options.entryUrl || selectors.DEFAULT_ENTRY_URL).trim()
   const collectMs = options.collectMs != null ? Number(options.collectMs) : 14000
   const logCtx = options.logContext && typeof options.logContext === 'object' ? options.logContext : {}
   const targetId = options.targetId || null
+  const navigateOnce = !!options.navigateOnce
+  const skipNavigate = !!options.skipNavigate
   const fetchedAt = new Date().toISOString()
   const merged = {
     shopName: null,
     shopId: null,
     shopIdSource: null,
+    phone: null,
+    address: null,
     businessStatus: '未知',
     orders: []
   }
 
   try {
     await cdpNavigate.waitForCdpReady(port, 15000)
-    const navAt = Date.now()
-    await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
-    await new Promise(r => setTimeout(r, 1500))
-    logNative('jddj.scrape.navigate', {
-      runId: logCtx.runId || null,
-      envId: logCtx.envId || null,
-      url: entryUrl,
-      elapsedMs: Date.now() - navAt
-    })
+    if (!skipNavigate && !navigateOnce) {
+      const navAt = Date.now()
+      await cdpNavigate.navigateToUrl(port, entryUrl, 20000, { targetId })
+      await new Promise(r => setTimeout(r, 1500))
+      logNative('jddj.scrape.navigate', {
+        runId: logCtx.runId || null,
+        envId: logCtx.envId || null,
+        url: entryUrl,
+        elapsedMs: Date.now() - navAt
+      })
+    }
 
-    // 1) Network intercept
+    // 1) Network intercept。navigateOnce 只在这里打开一次页面，并在抓到店铺响应后提前结束。
     let net = { bodies: [], urls: [] }
     let parsedBodies = 0
     try {
       net = await cdpNavigate.collectNetworkResponses(port, {
         urlPatterns: selectors.XHR_URL_PATTERNS,
-        navigateUrl: entryUrl,
+        navigateUrl: skipNavigate ? undefined : entryUrl,
         collectMs,
         preferUrlRe: /jddj\.com/i,
         maxBodies: 40,
-        targetId
+        targetId,
+        stopWhen: bodyHasShopSignal
       })
       logNative('jddj.scrape.network', {
         runId: logCtx.runId || null,
@@ -543,7 +653,7 @@ async function scrapeJddj(port, options = {}) {
         urlCount: Array.isArray(net.urls) ? net.urls.length : 0,
         bodyCount: Array.isArray(net.bodies) ? net.bodies.length : 0,
         pageUrl: net.pageUrl || null,
-        urls: (net.urls || []).slice(0, 30)
+        hitShop: (net.bodies || []).some(item => item && bodyHasShopSignal(item.body))
       })
     } catch (err) {
       // fail soft → DOM
@@ -563,6 +673,8 @@ async function scrapeJddj(port, options = {}) {
         shopName: part.shopName,
         shopId: part.shopId,
         shopIdSource: part.shopIdSource,
+        phone: part.phone,
+        address: part.address,
         businessStatus: part.businessStatus || null,
         orders: part.orders
       })
@@ -627,6 +739,8 @@ async function scrapeJddj(port, options = {}) {
           shopName: dom.shopName,
           shopId: dom.shopId,
           shopIdSource: dom.shopIdSource,
+          phone: dom.phone,
+          address: dom.address,
           businessStatus: isKnownBusinessStatus(domStatus) ? domStatus : null,
           orders: Array.isArray(dom.orders)
             ? dom.orders
@@ -716,6 +830,8 @@ async function scrapeJddj(port, options = {}) {
         shopName: merged.shopName,
         shopId: merged.shopId || null,
         shopIdSource: merged.shopIdSource || null,
+        phone: merged.phone || null,
+        address: merged.address || null,
         businessStatus: statusNorm,
         orders: merged.orders || [],
         fetchedAt,
@@ -737,6 +853,8 @@ async function scrapeJddj(port, options = {}) {
       shopName: merged.shopName,
       shopId: merged.shopId || null,
       shopIdSource: merged.shopIdSource || null,
+      phone: merged.phone || null,
+      address: merged.address || null,
       businessStatus: statusNorm,
       orders: merged.orders || [],
       fetchedAt,

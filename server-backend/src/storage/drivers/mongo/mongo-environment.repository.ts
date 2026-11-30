@@ -47,7 +47,10 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     const skip = Math.max(0, options.skip || 0)
     const limit = Math.max(1, options.limit || 20)
     const desc = options.sortOrder === 'desc' ? -1 : 1
-    const sortBy = options.sortBy === 'createdAt' ? 'createdAt' : 'id'
+    const sortBy =
+      options.sortBy === 'createdAt' || options.sortBy === 'name' || options.sortBy === 'shopId'
+        ? options.sortBy
+        : 'id'
 
     if (sortBy === 'createdAt') {
       const docs = await this.envModel
@@ -59,16 +62,26 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     }
 
     const match = this.buildQuery(filter)
+    const sort =
+      sortBy === 'name'
+        ? { _name: desc, _envIdNum: desc }
+        : sortBy === 'shopId'
+          ? { _shopId: desc, _envIdNum: desc }
+          : { _envIdNum: desc, envId: desc }
     const rows = await this.envModel.aggregate([
       { $match: match },
       {
         $addFields: {
           _envIdNum: {
             $convert: { input: '$envId', to: 'int', onError: 0, onNull: 0 }
+          },
+          _name: { $ifNull: ['$name', ''] },
+          _shopId: {
+            $toString: { $ifNull: ['$payload.siteSnapshot.jddj.shopId', ''] }
           }
         }
       },
-      { $sort: { _envIdNum: desc, envId: desc } },
+      { $sort: sort },
       { $skip: skip },
       { $limit: limit }
     ])
@@ -232,14 +245,36 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     }
     const q = filter.q != null ? String(filter.q).trim() : ''
     if (q) {
+      const field = String(filter.qField || 'all').trim().toLowerCase()
       const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      and.push({
-        $or: [
-          { name: { $regex: escaped, $options: 'i' } },
-          { envId: { $regex: escaped, $options: 'i' } },
-          { 'payload.siteSnapshot.jddj.shopId': { $regex: escaped, $options: 'i' } }
-        ]
-      })
+      const or: FilterQuery<EnvironmentDocument>[] = []
+      const want = (name: string) => field === 'all' || field === name
+      const shopIdAsText = {
+        $toString: { $ifNull: ['$payload.siteSnapshot.jddj.shopId', ''] }
+      }
+      if (want('name')) {
+        or.push({ name: { $regex: escaped, $options: 'i' } })
+        or.push({ 'payload.siteSnapshot.jddj.shopName': { $regex: escaped, $options: 'i' } })
+      }
+      if (want('shop')) {
+        or.push({
+          $expr: {
+            $regexMatch: { input: shopIdAsText, regex: escaped, options: 'i' }
+          }
+        })
+        if (field === 'shop') {
+          or.push({ 'payload.siteSnapshot.jddj.shopName': { $regex: escaped, $options: 'i' } })
+        }
+      }
+      if (want('id')) {
+        if (/^\d+$/.test(q)) {
+          or.push({ envId: q })
+          or.push({ envId: { $regex: `^${escaped}` } })
+        } else {
+          or.push({ envId: { $regex: escaped, $options: 'i' } })
+        }
+      }
+      if (or.length) and.push({ $or: or })
     }
     if (and.length === 1) {
       Object.assign(query, and[0])

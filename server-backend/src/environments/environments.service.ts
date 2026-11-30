@@ -24,6 +24,7 @@ import {
   withEnvironmentDefaults
 } from '../browser/fingerprint.defaults'
 import { addGroup, listGroups, GroupItem } from '../browser/groups.store'
+import { normalizeQueryField } from '../storage/group-filter.util'
 
 export const DEFAULT_GROUP_NAME = '默认分组'
 
@@ -127,6 +128,7 @@ export class EnvironmentsService {
       limit?: number
       group?: string
       q?: string
+      qField?: string
       sortBy?: string
       sortOrder?: string
       shopId?: string
@@ -141,9 +143,13 @@ export class EnvironmentsService {
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 20))
     const group = query.group != null ? String(query.group).trim() : ''
     const q = query.q != null ? String(query.q).trim() : ''
+    const qField = normalizeQueryField(query.qField)
     const shopId = query.shopId != null ? String(query.shopId).trim() : ''
     const ownerIdQuery = query.ownerId != null ? String(query.ownerId).trim() : ''
-    const sortBy = query.sortBy === 'createdAt' ? 'createdAt' : 'id'
+    const sortBy =
+      query.sortBy === 'createdAt' || query.sortBy === 'name' || query.sortBy === 'shopId'
+        ? query.sortBy
+        : 'id'
     const sortOrder = query.sortOrder === 'desc' ? 'desc' : 'asc'
     const summary = String(query.view || '').toLowerCase() === 'summary'
     const beforeId = query.beforeId != null ? String(query.beforeId).trim() : ''
@@ -156,7 +162,7 @@ export class EnvironmentsService {
           }
         : { tenantId: user.tenantId, accessibleBy: user.id }),
       ...(group ? { group } : {}),
-      ...(q ? { q } : {}),
+      ...(q ? { q, qField } : {}),
       ...(shopId ? { shopId } : {}),
       ...(beforeId ? { beforeId } : {})
     }

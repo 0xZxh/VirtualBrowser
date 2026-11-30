@@ -2,13 +2,13 @@ const fs = require('fs')
 const path = require('path')
 const net = require('net')
 const http = require('http')
-const { spawn, execFileSync } = require('child_process')
+const { spawn, execFile, execFileSync } = require('child_process')
 const { URL } = require('url')
 const profileSync = require('./profile-sync')
 const cloudSync = require('./cloud-sync')
 const crxStore = require('./crx-store')
 const cdpNavigate = require('./cdp-navigate')
-const { normalizeCookieEntry } = require('./cookie-normalize')
+const { normalizeCookieEntry, fingerprintCookies } = require('./cookie-normalize')
 const sessionWorker = require('./session-worker')
 const { logNative, warnNative, errorNative } = require('./file-logger')
 const passwordVaultInject = require('./password-vault-inject')
@@ -45,6 +45,16 @@ const cloudTokenByEnv = new Map()
 /** stopBrowser 已上传时，跳过紧随其后的 exit auto-pack，避免重复上传 */
 /** @type {Set<string>} */
 const skipNextAutoPack = new Set()
+
+/** 上次启动崩溃或 CDP 未就绪的环境，下次才扫进程并清洗扩展 */
+/** @type {Set<string>} */
+const uncleanLaunch = new Set()
+
+/** 已为某个 crash-skip 版本清洗过扩展，避免每次手动打开都删一遍 */
+/** @type {Map<string, number|string>} */
+const purgedCrashSkip = new Map()
+
+const APPLIED_COOKIE_REV_FILE = '.vb-cookie-rev'
 
 /** @type {Map<string, number>} */
 const envDebugPorts = new Map()
@@ -119,23 +129,83 @@ function shouldInjectFormCookies(workerDir, cookie) {
   return { inject: true, reason: 'empty-local-profile' }
 }
 
+function readAppliedCookieRev(workerDir) {
+  try {
+    return String(fs.readFileSync(path.join(workerDir, APPLIED_COOKIE_REV_FILE), 'utf8') || '').trim()
+  } catch (_) {
+    return ''
+  }
+}
+
+function writeAppliedCookieRev(workerDir, rev) {
+  if (!rev) return
+  try {
+    fs.writeFileSync(path.join(workerDir, APPLIED_COOKIE_REV_FILE), String(rev), 'utf8')
+  } catch (err) {
+    warnNative('CDP cookie rev write failed', {
+      error: err && err.message ? err.message : String(err)
+    })
+  }
+}
+
+/**
+ * 挂机：表单 Cookie 指纹变了，或旧数据从未应用过，才注入。
+ * 指纹一致则信任本地会话。
+ */
+function sessionInjectDecision(workerDir, cookie) {
+  if (
+    !cookie ||
+    Number(cookie.mode) !== 1 ||
+    !Array.isArray(cookie.value) ||
+    cookie.value.length === 0
+  ) {
+    return { inject: false, reason: 'no-form-cookies', rev: '' }
+  }
+  const rev = cookie.rev ? String(cookie.rev) : fingerprintCookies(cookie.value)
+  const applied = readAppliedCookieRev(workerDir)
+  if (cookie.rev) {
+    if (applied && applied === String(cookie.rev)) {
+      return { inject: false, reason: 'rev-match', rev }
+    }
+    return {
+      inject: true,
+      reason: applied ? 'rev-changed' : 'rev-unapplied',
+      rev: String(cookie.rev)
+    }
+  }
+  if (!applied) {
+    return { inject: true, reason: 'legacy-unapplied', rev }
+  }
+  return { inject: false, reason: 'legacy-already-applied', rev }
+}
+
 /**
  * @returns {Promise<{ skipped: boolean, reason: string, ok?: number, fail?: number }>}
  */
 async function maybeInjectFormCookies(envId, workerDir, debuggingPort, cookie, label) {
   const id = String(envId)
-  const decision = shouldInjectFormCookies(workerDir, cookie)
+  const session = label === 'session'
+  const decision = session
+    ? sessionInjectDecision(workerDir, cookie)
+    : shouldInjectFormCookies(workerDir, cookie)
   if (!decision.inject) {
-    if (decision.reason === 'local-session-present') {
+    if (
+      decision.reason === 'local-session-present' ||
+      decision.reason === 'rev-match' ||
+      decision.reason === 'legacy-already-applied'
+    ) {
       logNative('CDP cookie inject skipped', {
         envId: id,
         reason: decision.reason,
-        sessionMode: label === 'session'
+        sessionMode: session
       })
     }
     return { skipped: true, reason: decision.reason }
   }
   const result = await cdpNavigate.injectCookies(debuggingPort, cookie.value, 15000)
+  if (session && decision.rev && result && Number(result.ok) > 0) {
+    writeAppliedCookieRev(workerDir, decision.rev)
+  }
   console.log(
     `[native-runtime] ${label} CDP cookie inject envId=`,
     id,
@@ -409,6 +479,18 @@ function getRunningIds() {
     else running.delete(id)
   }
   return ids
+}
+
+/** 用户手动打开的窗口（非挂机会话）。挂机让路，避免再抢内核。 */
+function hasManualBrowserRunning() {
+  for (const [id, proc] of running.entries()) {
+    if (!proc || proc.exitCode != null || proc.killed) {
+      running.delete(id)
+      continue
+    }
+    if (!proc.vbSessionMode) return true
+  }
+  return false
 }
 
 function extractBearerToken(req) {
@@ -754,6 +836,40 @@ function isAbnormalExitCode(code) {
 
 const SINGLETON_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket']
 
+function hasSingletonLock(workerDir) {
+  return SINGLETON_LOCK_FILES.some(name => {
+    try {
+      return fs.existsSync(path.join(workerDir, name))
+    } catch (_) {
+      return false
+    }
+  })
+}
+
+function shouldPurgeExtensions(envId, sessionMode) {
+  const id = String(envId)
+  if (uncleanLaunch.has(id)) return true
+  if (sessionMode) return false
+  const ver = cloudSync.readCrashSkipVersion(id)
+  if (ver == null) return false
+  return purgedCrashSkip.get(id) !== ver
+}
+
+function markPurgedCrashSkip(envId) {
+  const id = String(envId)
+  const ver = cloudSync.readCrashSkipVersion(id)
+  if (ver != null) purgedCrashSkip.set(id, ver)
+}
+
+function launchNeedsProcessScan(envId, workerDir) {
+  const id = String(envId)
+  const tracked = running.get(id)
+  if (tracked && tracked.exitCode == null && !tracked.killed) return true
+  if (hasSingletonLock(workerDir)) return true
+  if (uncleanLaunch.has(id)) return true
+  return false
+}
+
 function clearSingletonLocks(workerDir) {
   for (const name of SINGLETON_LOCK_FILES) {
     const p = path.join(workerDir, name)
@@ -937,12 +1053,12 @@ function purgeExtensionPollution(workerDir) {
  * 备份目录：Workers/{id}.corrupt-{timestamp}，不立即删除以便人工排查。
  * @returns {{ backupPath: string | null, reset: boolean }}
  */
-function backupAndResetWorkerProfile(envId, workerDir) {
+async function backupAndResetWorkerProfile(envId, workerDir) {
   const id = String(envId)
   const dir = String(workerDir)
   let backupPath = null
   try {
-    killStaleWorkerProcesses(id, dir)
+    await killStaleWorkerProcesses(id, dir)
   } catch (_) {
     /* ignore */
   }
@@ -1079,6 +1195,15 @@ async function forcePullWorkerProfile(envId, req, options = {}) {
 /**
  * Windows：按 PID 杀进程树（Chromium 会拉起多个同名子进程）。
  */
+function execFileAsync(file, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, opts, (err, stdout) => {
+      if (err) reject(err)
+      else resolve(stdout)
+    })
+  })
+}
+
 function killPidTree(pid) {
   const n = Number(pid)
   if (!Number.isFinite(n) || n <= 0) return false
@@ -1111,7 +1236,7 @@ function killPidTree(pid) {
  * 桌面壳与内核同名 VirtualBrowser.exe，必须用命令行参数区分。
  * @param {{ exceptPids?: Iterable<number|string> }} [options]
  */
-function killStaleWorkerProcesses(envId, workerDir, options = {}) {
+async function killStaleWorkerProcesses(envId, workerDir, options = {}) {
   if (process.platform !== 'win32') return { killed: 0 }
   const id = String(envId)
   const workerMarker = `--worker-id=${id}`
@@ -1123,14 +1248,16 @@ function killStaleWorkerProcesses(envId, workerDir, options = {}) {
   }
   let killed = 0
   try {
-    const raw = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-Command',
-        "Get-CimInstance Win32_Process -Filter \"Name='VirtualBrowser.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
-      ],
-      { encoding: 'utf8', windowsHide: true, timeout: 15000 }
+    const raw = String(
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name='VirtualBrowser.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 15000 }
+      ) || ''
     ).trim()
     if (!raw) return { killed: 0 }
     const rows = JSON.parse(raw)
@@ -1210,11 +1337,15 @@ function killAllWorkerKernels() {
   return { killed }
 }
 
-/** 启动前：结束残留内核 + 清 Singleton 锁，避免「点了没窗 / CDP 不起」 */
-async function prepareWorkerForLaunch(envId, workerDir) {
+/**
+ * 启动前：仅在残留进程、Singleton 锁或上次崩溃时扫进程。
+ * 扩展目录只在崩溃 / CDP 未就绪时清洗。
+ */
+async function prepareWorkerForLaunch(envId, workerDir, options = {}) {
   const id = String(envId)
   const tracked = running.get(id)
   const killedPids = []
+  const needScan = options.forceScan === true || launchNeedsProcessScan(id, workerDir)
   if (tracked && tracked.exitCode == null && !tracked.killed) {
     const pid = tracked.pid
     try {
@@ -1234,25 +1365,29 @@ async function prepareWorkerForLaunch(envId, workerDir) {
     // 给旧进程 exit 回调一点时间，降低误杀新 spawn 的窗口
     await sleepMs(250)
   }
-  // 关窗后助手进程常无 Singleton 锁，启动前一律扫残留（勿杀即将使用的空 except）
-  const killed = killStaleWorkerProcesses(envId, workerDir, {
-    exceptPids: killedPids
-  }).killed
-  clearSingletonLocks(workerDir)
-  // 清洗扩展污染（开过 password-sync / CRX 的脏环境否则易 CDP ECONNREFUSED）
-  try {
-    purgeExtensionPollution(workerDir)
-  } catch (err) {
-    warnNative('password-sync.purge.unexpected', {
-      envId: id,
-      error: err && err.message ? err.message : String(err)
+  let killed = 0
+  if (needScan) {
+    const swept = await killStaleWorkerProcesses(envId, workerDir, {
+      exceptPids: killedPids
     })
+    killed = swept.killed
   }
-  return { killed }
+  clearSingletonLocks(workerDir)
+  if (options.purgeExtensions) {
+    try {
+      purgeExtensionPollution(workerDir)
+    } catch (err) {
+      warnNative('password-sync.purge.unexpected', {
+        envId: id,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
+  }
+  return { killed, scanned: needScan }
 }
 
 function attachExitHandler(proc, id, workerDir, req) {
-  proc.on('exit', code => {
+  proc.on('exit', async code => {
     const current = running.get(id)
     const isCurrent = current === proc
     if (!isCurrent) {
@@ -1269,11 +1404,9 @@ function attachExitHandler(proc, id, workerDir, req) {
       const except = []
       if (current && current.pid) except.push(current.pid)
       if (proc.pid) except.push(proc.pid)
-      try {
-        killStaleWorkerProcesses(id, workerDir, { exceptPids: except })
-      } catch (err) {
+      killStaleWorkerProcesses(id, workerDir, { exceptPids: except }).catch(err => {
         console.warn('[native-runtime] superseded exit sweep failed:', err.message)
-      }
+      })
       return
     }
 
@@ -1285,7 +1418,7 @@ function attachExitHandler(proc, id, workerDir, req) {
       if (proc.pid) except.push(proc.pid)
       const still = running.get(id)
       if (still && still.pid) except.push(still.pid)
-      const swept = killStaleWorkerProcesses(id, workerDir, { exceptPids: except })
+      const swept = await killStaleWorkerProcesses(id, workerDir, { exceptPids: except })
       if (swept.killed > 0) {
         console.log(
           '[native-runtime] exit sweep killed=',
@@ -1392,12 +1525,8 @@ function attachExitHandler(proc, id, workerDir, req) {
  */
 function buildSessionLaunchArgs(options = {}) {
   const args = []
-  if (options.headlessHint) {
-    args.push('--headless=new')
-    args.push('--disable-gpu')
-  }
-  if (options.minimize || options.headlessHint) {
-    // 不抢焦点 / 离屏（Windows 指纹内核常忽略标准 headless）
+  if (options.minimize || options.headlessHint || options.sessionMode) {
+    // 指纹内核不吃 --headless=new，挂机只用离屏窗口，避免多一段无效初始化
     args.push('--window-position=-32000,-32000')
     args.push('--window-size=1280,800')
   }
@@ -1430,55 +1559,32 @@ async function launchBrowserInner(envId, req, options = {}) {
   }
   const workerDir = path.join(workersRoot, id)
   ensureDir(workerDir)
-  const prepared = await prepareWorkerForLaunch(id, workerDir)
-  if (prepared.killed > 0) {
-    console.log(
-      '[native-runtime] cleared stale kernels before launch envId=',
-      id,
-      'killed=',
-      prepared.killed
-    )
-    // 给 OS 一点时间释放 profile 文件锁
-    await sleepMs(400)
-  }
+  const launchStarted = Date.now()
+  let prepareMs = 0
+  let pullMs = 0
+  let cdpReadyMs = 0
   const token = getCloudToken(req)
   if (token) {
     cloudTokenByEnv.set(id, token)
   }
 
-  // 云端较新则 pull（带超时、fail-soft）。会话任务可 skipCloudPull（已单独拉过）。
-  // 普通启动默认开启短超时 pull，避免多机 profile 过旧；超时不阻断启动。
-  if (!options.skipCloudPull) {
-    const pullTimeoutMs =
-      options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : 8000
-    console.log(
-      '[native-runtime] launchBrowser: pullProfileIfNeeded envId=',
-      id,
-      'timeoutMs=',
-      pullTimeoutMs
-    )
-    await pullProfileIfNeeded(id, req, { timeoutMs: pullTimeoutMs })
-  } else {
-    console.log(
-      '[native-runtime] launchBrowser: skip cloud pull envId=',
-      id
-    )
-  }
-
-  await ensureEnvInListFile(id, req).catch(() => {})
-  const item = refreshWorkerVirtualDat(id)
-
-  const userCrxPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
-  /**
-   * 内置密码同步扩展默认开启（外置目录）；VB_PASSWORD_SYNC_EXT=0 可关。
-   */
   const passwordSyncExtDisabled =
     String(process.env.VB_PASSWORD_SYNC_EXT || '').trim() === '0'
-  let passwordSyncExtDir = null
-  if (!passwordSyncExtDisabled && !options.sessionMode && token) {
+  const passwordPromise = (async () => {
+    if (passwordSyncExtDisabled || options.sessionMode || !token) {
+      logNative('password-sync.ext.skipped', {
+        envId: id,
+        reason: passwordSyncExtDisabled
+          ? 'disabled-by-env'
+          : options.sessionMode
+            ? 'session-mode'
+            : 'no-token'
+      })
+      return null
+    }
     try {
       const session = await passwordSyncBridge.registerEnvSession(id, token)
-      passwordSyncExtDir = passwordSyncExtension.preparePasswordSyncExtension(
+      return passwordSyncExtension.preparePasswordSyncExtension(
         id,
         {
           bridgeUrl: session.bridgeUrl,
@@ -1492,28 +1598,71 @@ async function launchBrowserInner(envId, req, options = {}) {
         envId: id,
         error: err && err.message ? err.message : String(err)
       })
-      passwordSyncExtDir = null
+      return null
     }
-  } else {
-    logNative('password-sync.ext.skipped', {
-      envId: id,
-      reason: passwordSyncExtDisabled
-        ? 'disabled-by-env'
-        : options.sessionMode
-          ? 'session-mode'
-          : 'no-token'
+  })()
+
+  const pullTimeoutMs =
+    options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : 8000
+  const purgeFirst = shouldPurgeExtensions(id, !!options.sessionMode)
+  // 没有残留进程时，云端比对与进程清理并行。有残留则先清再拉，避免解压到还被占用的目录。
+  const pullParallel = !options.skipCloudPull && !launchNeedsProcessScan(id, workerDir)
+  const prepareStarted = Date.now()
+  const preparePromise = prepareWorkerForLaunch(id, workerDir, {
+    purgeExtensions: purgeFirst
+  })
+  let pullPromise = null
+  if (pullParallel) {
+    console.log(
+      '[native-runtime] launchBrowser: pullProfileIfNeeded envId=',
+      id,
+      'timeoutMs=',
+      pullTimeoutMs,
+      'parallel=true'
+    )
+    const pullStarted = Date.now()
+    pullPromise = pullProfileIfNeeded(id, req, { timeoutMs: pullTimeoutMs }).finally(() => {
+      pullMs += Date.now() - pullStarted
     })
   }
 
-  // 曾崩溃的环境：仅预清理扩展污染，绝不在首启前预剥 Cookie（避免后台偶发超时标记 crashSkip 后直接清空登录态）
-  const crashSkipVer = cloudSync.readCrashSkipVersion(id)
-  if (crashSkipVer != null && !options.sessionMode) {
-    try {
-      purgeExtensionPollution(workerDir)
-    } catch (_) {
-      /* ignore */
-    }
+  const prepared = await preparePromise
+  prepareMs = Date.now() - prepareStarted
+  if (purgeFirst) markPurgedCrashSkip(id)
+  if (prepared.killed > 0) {
+    console.log(
+      '[native-runtime] cleared stale kernels before launch envId=',
+      id,
+      'killed=',
+      prepared.killed
+    )
+    await sleepMs(400)
   }
+
+  if (!options.skipCloudPull && !pullPromise) {
+    console.log(
+      '[native-runtime] launchBrowser: pullProfileIfNeeded envId=',
+      id,
+      'timeoutMs=',
+      pullTimeoutMs
+    )
+    const pullStarted = Date.now()
+    pullPromise = pullProfileIfNeeded(id, req, { timeoutMs: pullTimeoutMs }).finally(() => {
+      pullMs += Date.now() - pullStarted
+    })
+  } else if (options.skipCloudPull) {
+    console.log('[native-runtime] launchBrowser: skip cloud pull envId=', id)
+  }
+
+  const [passwordSyncExtDir] = await Promise.all([
+    passwordPromise,
+    pullPromise || Promise.resolve(null)
+  ])
+
+  await ensureEnvInListFile(id, req).catch(() => {})
+  const item = refreshWorkerVirtualDat(id)
+
+  const userCrxPaths = crxStore.getEnabledExtensionPathsForEnv(id, getEnvCrxIds(id))
 
   const skipUiNavigate = !!options.skipUiNavigate || !!options.sessionMode
   let startupUrl = resolveLaunchStartupUrl(item)
@@ -1553,10 +1702,15 @@ async function launchBrowserInner(envId, req, options = {}) {
       }
     }
 
-    // 重试前清残留内核 + 扩展污染，避免端口/profile 锁与脏 Preferences
-    const preparedRetry = await prepareWorkerForLaunch(id, workerDir)
-    if (preparedRetry.killed > 0) {
-      await sleepMs(300)
+    // 外层刚清理过则跳过第二次扫描。重试时再清残留，并在上次 CDP 失败时洗扩展。
+    if (!launchOpts.skipPrepare) {
+      const preparedRetry = await prepareWorkerForLaunch(id, workerDir, {
+        purgeExtensions: uncleanLaunch.has(id)
+      })
+      if (uncleanLaunch.has(id)) markPurgedCrashSkip(id)
+      if (preparedRetry.killed > 0) {
+        await sleepMs(300)
+      }
     }
 
     const debuggingPort = allocateDebugPort()
@@ -1565,7 +1719,10 @@ async function launchBrowserInner(envId, req, options = {}) {
     const spawnArgs = [
       `--worker-id=${id}`,
       `--user-data-dir=${workerDir}`,
-      `--remote-debugging-port=${debuggingPort}`
+      `--remote-debugging-port=${debuggingPort}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-component-update'
     ]
     if (!options.sessionMode) {
       spawnArgs.push(
@@ -1599,7 +1756,9 @@ async function launchBrowserInner(envId, req, options = {}) {
       stdio: 'ignore',
       windowsHide
     })
+    let cdpWaitStarted = Date.now()
     proc.unref()
+    proc.vbSessionMode = !!options.sessionMode
     running.set(id, proc)
     attachExitHandler(proc, id, workerDir, req)
     console.log('[native-runtime] launchBrowser id=', id, 'debuggingPort=', debuggingPort)
@@ -1670,18 +1829,21 @@ async function launchBrowserInner(envId, req, options = {}) {
         err.cdpNotReady = true
       }
       err.loadedExtCount = extPaths.length
+      uncleanLaunch.add(id)
       throw err
     } finally {
       if (exitWatcher) {
         proc.removeListener('exit', exitWatcher)
       }
+      if (cdpWaitStarted) cdpReadyMs += Date.now() - cdpWaitStarted
     }
 
     return {
       proc,
       debuggingPort,
       loadedExtCount: extPaths.length,
-      passwordSyncExtLoaded: syncLoaded
+      passwordSyncExtLoaded: syncLoaded,
+      cdpReadyMs
     }
   }
 
@@ -1762,7 +1924,10 @@ async function launchBrowserInner(envId, req, options = {}) {
   }
 
   try {
-    const first = await spawnAndWaitCdp({ includeExtensions: wantExtensionsFirst })
+    const first = await spawnAndWaitCdp({
+      includeExtensions: wantExtensionsFirst,
+      skipPrepare: true
+    })
     proc = first.proc
     debuggingPort = first.debuggingPort
     passwordSyncExtLoaded = first.passwordSyncExtLoaded
@@ -1849,7 +2014,7 @@ async function launchBrowserInner(envId, req, options = {}) {
     markLocalCloudVersionAsCrashSkip(id)
     try {
       await prepareWorkerForLaunch(id, workerDir)
-      const reset = backupAndResetWorkerProfile(id, workerDir)
+      const reset = await backupAndResetWorkerProfile(id, workerDir)
       logNative('worker.profile.reset-done', {
         envId: id,
         backupPath: reset.backupPath
@@ -1921,14 +2086,39 @@ async function launchBrowserInner(envId, req, options = {}) {
   }
 
   if (lastLaunchErr) {
+    const failedMs = Date.now() - launchStarted
+    warnNative('launch.timing', {
+      envId: id,
+      prepareMs,
+      pullMs,
+      cdpReadyMs,
+      totalMs: failedMs,
+      failed: true,
+      sessionMode: !!options.sessionMode
+    })
     throw wrapCdpFail(lastLaunchErr)
   }
 
+  uncleanLaunch.delete(id)
+  const totalMs = Date.now() - launchStarted
+  const timing = {
+    envId: id,
+    prepareMs,
+    pullMs,
+    cdpReadyMs,
+    totalMs,
+    sessionMode: !!options.sessionMode
+  }
+  logNative('launch.timing', timing)
+  if (totalMs > 8000) {
+    warnNative('launch.slow', timing)
+  }
   logNative('launchBrowser.done', {
     envId: id,
     debuggingPort,
     passwordSyncExtLoaded,
-    sessionMode: !!options.sessionMode
+    sessionMode: !!options.sessionMode,
+    totalMs
   })
 
   const autoCloseMs =
@@ -2036,20 +2226,22 @@ async function launchBrowserInner(envId, req, options = {}) {
       }
     })()
   } else {
-    // 会话模式：空本地会话才注入表单 Cookie；已有本地会话则信任磁盘登录态
-    ;(async () => {
-      try {
-        await maybeInjectFormCookies(
-          id,
-          workerDir,
-          debuggingPort,
-          item && item.cookie,
-          'session'
-        )
-      } catch (err) {
-        console.error('[native-runtime] session cookie inject failed:', err.message)
-      }
-    })()
+    // 挂机：返回调试端口前等 Cookie 注入完成，避免导航抢在新 Cookie 前面
+    try {
+      await maybeInjectFormCookies(
+        id,
+        workerDir,
+        debuggingPort,
+        item && item.cookie,
+        'session'
+      )
+    } catch (err) {
+      console.error('[native-runtime] session cookie inject failed:', err.message)
+      errorNative('session cookie inject failed', {
+        envId: id,
+        error: err && err.message ? err.message : String(err)
+      })
+    }
   }
 
   return {
@@ -2115,7 +2307,7 @@ async function stopBrowser(envId, req, options = {}) {
   running.delete(id)
   releaseDebugPortForEnv(id)
   // 无论是否在 running Map：扫同 env 的残留子进程（关窗后常见）
-  const swept = killStaleWorkerProcesses(id, workerDir)
+  const swept = await killStaleWorkerProcesses(id, workerDir)
   clearSessionStartupPollution(workerDir)
 
   // 杀进程后再 pack+upload：stop 会删 running，exit auto-pack 常被当成 superseded 跳过
@@ -2468,6 +2660,8 @@ async function handleNativeCall(name, params = [], req) {
       return stopBrowser(params[0], req, params[1] || {})
     case 'getRuningBrowser':
       return getRunningIds()
+    case 'hasManualBrowser':
+      return { open: hasManualBrowserRunning() }
     case 'getEnvDebugPort':
       return getEnvDebugPort(params[0])
     case 'getEnvDebugInfo':
@@ -2664,6 +2858,7 @@ module.exports = {
   checkProxy,
   handleNativeCall,
   getRunningIds,
+  hasManualBrowserRunning,
   isLaunchInProgress,
   ensureEnvInListFile,
   getEnvDebugPort,

@@ -19,6 +19,12 @@ import {
   isDevNativeBridgeMode,
   isNativeBridgeAvailable
 } from './native-bridge-client'
+import {
+  compareEnvironmentItems,
+  jddjOf,
+  matchesEnvironmentQuery,
+  normalizeQueryField
+} from '@lib/environment-query'
 
 /* eslint-disable */
 window.cr = {}
@@ -262,6 +268,7 @@ async function fetchPageFromBackend(query = {}) {
   const params = { page, limit }
   if (query.group) params.group = query.group
   if (query.q) params.q = query.q
+  if (query.qField) params.qField = query.qField
   if (query.sortBy) params.sortBy = query.sortBy
   if (query.sortOrder) params.sortOrder = query.sortOrder
   if (query.shopId) params.shopId = query.shopId
@@ -273,32 +280,27 @@ async function fetchPageFromBackend(query = {}) {
 }
 
 function normalizeListSort(query = {}) {
-  const sortBy = query.sortBy === 'createdAt' ? 'createdAt' : 'id'
+  const raw = query.sortBy
+  const sortBy =
+    raw === 'createdAt' || raw === 'name' || raw === 'shopId' ? raw : 'id'
   const sortOrder = query.sortOrder === 'desc' ? 'desc' : 'asc'
   return { sortBy, sortOrder }
 }
 
 function compareBrowserItems(a, b, sortBy, sortOrder) {
-  const mul = sortOrder === 'desc' ? -1 : 1
-  if (sortBy === 'createdAt') {
-    const ta =
-      Date.parse(String((a && a.createdAt) || '')) ||
-      Number(a && a.timestamp) ||
-      0
-    const tb =
-      Date.parse(String((b && b.createdAt) || '')) ||
-      Number(b && b.timestamp) ||
-      0
-    if (ta !== tb) return (ta - tb) * mul
+  return compareEnvironmentItems(a, b, sortBy, sortOrder)
+}
+
+function environmentQueryInput(item, query) {
+  const jddj = jddjOf(item)
+  return {
+    q: query.q,
+    field: query.qField,
+    name: item && item.name,
+    envId: item && item.id,
+    shopId: jddj.shopId,
+    shopName: jddj.shopName
   }
-  const ia = Number(a && a.id)
-  const ib = Number(b && b.id)
-  if (Number.isFinite(ia) && Number.isFinite(ib) && ia !== ib) {
-    return (ia - ib) * mul
-  }
-  return String((a && a.id) || '').localeCompare(String((b && b.id) || ''), undefined, {
-    numeric: true
-  }) * mul
 }
 
 /** Fetch all pages (for group/admin helpers that still need full set). */
@@ -372,6 +374,39 @@ export async function clearBrowserListCache() {
   await chromeSend('setBrowserList', { users: [] }).catch(() => {})
 }
 
+/** 拉全量摘要后在本机按 ID / 门店 / 名称筛选和排序。 */
+async function rankBrowserListLocally(query, sortBy, sortOrder) {
+  const pageSize = 100
+  let page = 1
+  let total = Infinity
+  const all = []
+  while (all.length < total && page <= 50) {
+    const chunk = await fetchPageFromBackend({
+      page,
+      limit: pageSize,
+      group: query.group,
+      ownerId: query.ownerId,
+      view: query.view || 'summary',
+      sortBy: 'id',
+      sortOrder: 'desc'
+    })
+    total = Number(chunk.total) || 0
+    const items = chunk.items || []
+    all.push(...items)
+    if (!items.length || items.length < pageSize) break
+    page += 1
+  }
+  const q = query.q != null ? String(query.q).trim() : ''
+  const next = q
+    ? all.filter(item => matchesEnvironmentQuery(environmentQueryInput(item, query)))
+    : all.slice()
+  next.sort((a, b) => compareBrowserItems(a, b, sortBy, sortOrder))
+  const pageNum = Math.max(1, Number(query.page) || 1)
+  const limit = Math.max(1, Number(query.limit) || 20)
+  const start = (pageNum - 1) * limit
+  return { items: next.slice(start, start + limit), total: next.length }
+}
+
 /**
  * Server-side page for browser list UI.
  * @param {object} [query]
@@ -414,24 +449,7 @@ export async function getBrowserListPage(query = {}) {
       })
     }
     if (q) {
-      const lower = q.toLowerCase()
-      next = next.filter(item => {
-        const name = String(item.name == null ? '' : item.name).toLowerCase()
-        const id = String(item.id == null ? '' : item.id)
-        const itemShopId = String(
-          (item.siteSnapshot &&
-            item.siteSnapshot.jddj &&
-            item.siteSnapshot.jddj.shopId) ||
-            ''
-        ).toLowerCase()
-        return (
-          id === q ||
-          id.toLowerCase() === lower ||
-          name.includes(lower) ||
-          id.toLowerCase().includes(lower) ||
-          (itemShopId && itemShopId.includes(lower))
-        )
-      })
+      next = next.filter(item => matchesEnvironmentQuery(environmentQueryInput(item, query)))
     }
     const { sortBy, sortOrder } = normalizeListSort(query)
     next.sort((a, b) => compareBrowserItems(a, b, sortBy, sortOrder))
@@ -446,6 +464,18 @@ export async function getBrowserListPage(query = {}) {
       await mergeSyncToBridge(items, { syncWorkers: 'none' })
     }
     return { items, total: next.length }
+  }
+
+  const q = query.q != null ? String(query.q).trim() : ''
+  const { sortBy, sortOrder } = normalizeListSort(query)
+  // 旧云端把 ID、门店号、名称糊在一次模糊查询里。搜索和按名称/门店排序在客户端按全量摘要重排。
+  if (q || sortBy === 'name' || sortBy === 'shopId') {
+    const ranked = await rankBrowserListLocally(
+      { ...query, q, qField: normalizeQueryField(query.qField), view },
+      sortBy,
+      sortOrder
+    )
+    return ranked
   }
 
   let result = await fetchPageFromBackend({
@@ -505,7 +535,10 @@ function stripToListSummary(item) {
       jddj: {
         shopId: jddj.shopId,
         shopName: jddj.shopName,
+        phone: jddj.phone,
+        address: jddj.address,
         businessStatus: jddj.businessStatus,
+        firstLoginAt: jddj.firstLoginAt,
         lastRefreshAt: jddj.lastRefreshAt,
         sessionAlive: jddj.sessionAlive,
         ok: jddj.ok,
@@ -1008,7 +1041,8 @@ export async function runSessionKeepalive(envId, options = {}) {
  * 到家刷新：保活 + 抓取店铺名/营业状态/订单，并写入 site-snapshot。
  */
 export async function runJddjFetch(envId, options = {}) {
-  return chromeSendTimeout('runJddjFetch', 120000, envId, options)
+  // 须大于 session-worker 的整单超时（拉配置 + 抓取 + 落库），否则界面先超时，最近刷新时间不会更新
+  return chromeSendTimeout('runJddjFetch', 380000, envId, options)
 }
 
 export async function getSessionQueueStats() {
