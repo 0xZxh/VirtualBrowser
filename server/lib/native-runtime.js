@@ -46,6 +46,23 @@ const cloudTokenByEnv = new Map()
 /** @type {Set<string>} */
 const skipNextAutoPack = new Set()
 
+/**
+ * 本次启动开始时本地没有可同步资料，且没有拉到云端快照。
+ * 这种空会话可以注入表单 Cookie 来打开，但不能把 Cookie / profile 写回云端。
+ * @type {Set<string>}
+ */
+const guestPublishBlocked = new Set()
+
+function setGuestPublishBlocked(id, blocked) {
+  const key = String(id)
+  if (blocked) guestPublishBlocked.add(key)
+  else guestPublishBlocked.delete(key)
+}
+
+function isGuestPublishBlocked(id) {
+  return guestPublishBlocked.has(String(id))
+}
+
 /** 上次启动崩溃或 CDP 未就绪的环境，下次才扫进程并清洗扩展 */
 /** @type {Set<string>} */
 const uncleanLaunch = new Set()
@@ -701,6 +718,96 @@ async function uploadPackedSnapshot(id, zipPath, req) {
   return meta
 }
 
+/**
+ * 把本机已有的 Cookie/存储打成快照上传。
+ * 没有可打包资料或 zip 过小则跳过，不占云端版本。
+ * @param {string} id
+ * @param {object} req
+ * @param {{ requireLoggedIn?: boolean, ignoreGuestBlock?: boolean, reason?: string, throwOnError?: boolean }} [options]
+ */
+async function publishLocalProfile(id, req, options = {}) {
+  const envId = String(id)
+  const trigger = options.reason || 'publish'
+  const token = getCloudToken(req)
+  if (!token) {
+    logNative('profile.publish', { envId, skipped: true, reason: 'no-token', trigger })
+    return { uploaded: false, reason: 'no-token' }
+  }
+  if (!options.ignoreGuestBlock && isGuestPublishBlocked(envId)) {
+    logNative('profile.publish', {
+      envId,
+      skipped: true,
+      reason: 'guest-no-snapshot',
+      trigger
+    })
+    return { uploaded: false, reason: 'guest-no-snapshot' }
+  }
+  const workerDir = path.join(workersRoot, envId)
+  if (options.requireLoggedIn !== false) {
+    const loggedIn = sessionWorker.isLocalProfileLoggedIn(envId)
+    if (!loggedIn) {
+      logNative('profile.publish', {
+        envId,
+        skipped: true,
+        reason: 'no-user-cookie',
+        trigger
+      })
+      return { uploaded: false, reason: 'no-user-cookie' }
+    }
+  }
+  if (!profileSync.hasLocalSyncData(workerDir)) {
+    logNative('profile.publish', {
+      envId,
+      skipped: true,
+      reason: 'no-local-data',
+      trigger
+    })
+    return { uploaded: false, reason: 'no-local-data' }
+  }
+
+  try {
+    const outDir = profileSync.getSnapshotsDir(envId)
+    ensureDir(outDir)
+    const outPath = path.join(outDir, `profile-${Date.now()}.zip`)
+    const packed = profileSync.packProfile(workerDir, { outputPath: outPath })
+    const size = packed && packed.size ? packed.size : 0
+    if (size < MIN_PROFILE_UPLOAD_BYTES) {
+      warnNative('profile.publish', {
+        envId,
+        skipped: true,
+        reason: 'zip-too-small',
+        size,
+        trigger
+      })
+      return { uploaded: false, reason: 'zip-too-small', size }
+    }
+    const meta = await uploadPackedSnapshot(envId, packed.path, req)
+    logNative('profile.publish', {
+      envId,
+      uploaded: true,
+      trigger,
+      size,
+      version: meta && meta.version
+    })
+    return { uploaded: true, reason: 'ok', size, meta }
+  } catch (err) {
+    const gate = (err && (err.reason || err.code)) || 'error'
+    warnNative('profile.publish', {
+      envId,
+      uploaded: false,
+      trigger,
+      reason: gate,
+      error: err && err.message ? err.message : String(err)
+    })
+    if (options.throwOnError) throw err
+    return {
+      uploaded: false,
+      reason: gate,
+      error: err && err.message ? err.message : String(err)
+    }
+  }
+}
+
 async function getProfileSyncStatus(id, req) {
   const token = getCloudToken(req)
   const workerDir = path.join(workersRoot, id)
@@ -789,6 +896,38 @@ async function syncProfileToCloud(id, req) {
   return { action: 'upload', packed, meta }
 }
 
+function manualPullRefuseMessage(decision) {
+  const reason = decision && decision.reason
+  const cloudVersion =
+    decision && decision.cloudMeta && decision.cloudMeta.version != null
+      ? Number(decision.cloudMeta.version)
+      : null
+  const localVersion =
+    decision && decision.localCloudMeta && decision.localCloudMeta.version != null
+      ? Number(decision.localCloudMeta.version)
+      : null
+  if (reason === 'local-without-meta') {
+    return '本机有尚未上传的登录数据，拉取会覆盖真实 Cookie。请先在这台电脑上传到云端。'
+  }
+  if (reason === 'cloud-snapshot-too-small') {
+    return '云端快照过小，已拒绝拉取，以免覆盖本机资料。'
+  }
+  if (reason === 'no-cloud-snapshot') {
+    return '云端无快照。请先在已登录的那台电脑打开浏览器，登录资料会自动上传。'
+  }
+  if (reason === 'crash-skip-version') {
+    return '该云端快照曾导致启动崩溃，已拒绝拉取。'
+  }
+  if (
+    cloudVersion != null &&
+    localVersion != null &&
+    cloudVersion < localVersion
+  ) {
+    return '本机资料比云端新，已拒绝拉取以免覆盖。'
+  }
+  return ''
+}
+
 async function syncProfileFromCloud(id, req) {
   const runningIds = getRunningIds()
   if (runningIds.includes(id)) {
@@ -802,20 +941,46 @@ async function syncProfileFromCloud(id, req) {
   }
 
   const workerDir = path.join(workersRoot, id)
+  const decision = await cloudSync.shouldPullFromCloud(id, workerDir, token)
+  if (!decision.pull) {
+    const message = manualPullRefuseMessage(decision)
+    warnNative('cloud.pull.manual', {
+      envId: id,
+      pulled: false,
+      reason: decision.reason,
+      cloudVersion:
+        decision.cloudMeta && decision.cloudMeta.version != null
+          ? decision.cloudMeta.version
+          : null,
+      localVersion:
+        decision.localCloudMeta && decision.localCloudMeta.version != null
+          ? decision.localCloudMeta.version
+          : null
+    })
+    if (message) throw new Error(message)
+    return {
+      action: 'pull',
+      pulled: false,
+      reason: decision.reason || 'up-to-date',
+      cloudMeta: decision.cloudMeta || null
+    }
+  }
+
   ensureDir(workerDir)
-  logNative('cloud.pull.manual', { envId: id, phase: 'start' })
+  logNative('cloud.pull.manual', { envId: id, phase: 'start', reason: decision.reason })
   const result = await cloudSync.downloadSnapshot(id, workerDir, token)
   if (!result) {
     warnNative('cloud.pull.manual', { envId: id, result: 'no-snapshot' })
-    throw new Error('云端无快照')
+    throw new Error('云端无快照。请先在已登录的那台电脑打开浏览器，登录资料会自动上传。')
   }
   logNative('cloud.pull.manual', {
     envId: id,
     phase: 'ok',
+    reason: decision.reason,
     extracted: result.extracted,
     version: result.cloudMeta && result.cloudMeta.version
   })
-  return { action: 'pull', ...result }
+  return { action: 'pull', pulled: true, ...result }
 }
 
 function getEnvCrxIds(envId) {
@@ -1462,6 +1627,11 @@ function attachExitHandler(proc, id, workerDir, req) {
       logNative('exit.upload', { envId: id, skipped: true, reason: 'stop-already-uploaded' })
       return
     }
+    if (isGuestPublishBlocked(id)) {
+      cloudTokenByEnv.delete(id)
+      logNative('exit.upload', { envId: id, skipped: true, reason: 'guest-no-snapshot' })
+      return
+    }
     const exitToken = cloudTokenByEnv.get(id)
     cloudTokenByEnv.delete(id)
     const exitReq = exitToken
@@ -1604,6 +1774,9 @@ async function launchBrowserInner(envId, req, options = {}) {
 
   const pullTimeoutMs =
     options.pullTimeoutMs != null ? Number(options.pullTimeoutMs) : 8000
+  // 在拉取之前记下来。会话模式的 pull 发生在 launch 之前，这里看到的就是拉取结果。
+  const hadLocalBeforePull = profileSync.hasLocalSyncData(workerDir)
+  setGuestPublishBlocked(id, !hadLocalBeforePull)
   const purgeFirst = shouldPurgeExtensions(id, !!options.sessionMode)
   // 没有残留进程时，云端比对与进程清理并行。有残留则先清再拉，避免解压到还被占用的目录。
   const pullParallel = !options.skipCloudPull && !launchNeedsProcessScan(id, workerDir)
@@ -1654,10 +1827,20 @@ async function launchBrowserInner(envId, req, options = {}) {
     console.log('[native-runtime] launchBrowser: skip cloud pull envId=', id)
   }
 
-  const [passwordSyncExtDir] = await Promise.all([
+  const [passwordSyncExtDir, pullResult] = await Promise.all([
     passwordPromise,
     pullPromise || Promise.resolve(null)
   ])
+  const pulledSnapshot = !!(pullResult && pullResult.pulled)
+  const guestPublish = !hadLocalBeforePull && !pulledSnapshot
+  setGuestPublishBlocked(id, guestPublish)
+  logNative('launch.guest-publish', {
+    envId: id,
+    blocked: guestPublish,
+    hadLocalBeforePull,
+    pulledSnapshot,
+    pullReason: (pullResult && pullResult.reason) || null
+  })
 
   await ensureEnvInListFile(id, req).catch(() => {})
   const item = refreshWorkerVirtualDat(id)
@@ -2022,6 +2205,10 @@ async function launchBrowserInner(envId, req, options = {}) {
       // 重置后强制 pull；云端空包时：先「备份去 Cookie 恢复」，再失败则空目录启动
       const pulled = await forcePullWorkerProfile(id, req, { timeoutMs: 60000 })
       let recovered = !!(pulled && pulled.pulled)
+      if (recovered) {
+        // 崩溃恢复已经拿到云端快照，这次会话可以按对齐后的资料回写
+        setGuestPublishBlocked(id, false)
+      }
       if (
         !recovered &&
         reset.backupPath &&
@@ -2203,20 +2390,29 @@ async function launchBrowserInner(envId, req, options = {}) {
         })
       }
 
-      // 启动成功后回写最新 cookie（续期），失败不阻断
+      // 启动成功后回写最新 cookie（续期）。空会话只注入、不 PUT，也不上传 profile。
       try {
         await new Promise(r => setTimeout(r, 1500))
         const still = running.get(id)
         if (still && still.exitCode == null && !still.killed) {
+          const guestPublish = isGuestPublishBlocked(id)
           const synced = await sessionWorker.syncCookiesFromCdp(id, debuggingPort, token, {
-            timeoutMs: 12000
+            timeoutMs: 12000,
+            skipCloudPut: guestPublish
           })
           logNative('launch cookie sync-out', {
             envId: id,
             cookieCount: synced.cookieCount,
             loggedIn: !!synced.loggedIn,
-            cloudPut: synced.cloudPut || null
+            cloudPut: synced.cloudPut || null,
+            guestPublish
           })
+          if (synced.loggedIn && !guestPublish) {
+            await publishLocalProfile(id, req, {
+              requireLoggedIn: true,
+              reason: 'launch-logged-in'
+            })
+          }
         }
       } catch (err) {
         warnNative('launch cookie sync-out failed', {
@@ -2266,13 +2462,15 @@ async function stopBrowser(envId, req, options = {}) {
   const debugPort = getEnvDebugPort(id)
   const token = getCloudToken(req) || cloudTokenByEnv.get(id)
   const skipProfileUpload = options.skipProfileUpload === true
+  const guestPublish = isGuestPublishBlocked(id)
 
-  // 关闭前 CDP 回写 cookie（续期），失败不阻断关闭；有 user 才上云
+  // 关闭前 CDP 回写 cookie（续期），失败不阻断关闭；有 user 才上云。空会话不 PUT。
   let cookieLoggedIn = null
   if (proc && proc.exitCode == null && !proc.killed && debugPort) {
     try {
       const synced = await sessionWorker.syncCookiesFromCdp(id, debugPort, token, {
-        timeoutMs: 8000
+        timeoutMs: 8000,
+        skipCloudPut: guestPublish
       })
       cookieLoggedIn = !!synced.loggedIn
       logNative('stop.cookie', {
@@ -2313,6 +2511,8 @@ async function stopBrowser(envId, req, options = {}) {
   // 杀进程后再 pack+upload：stop 会删 running，exit auto-pack 常被当成 superseded 跳过
   if (skipProfileUpload) {
     logNative('stop.upload', { envId: id, skipped: true, reason: 'already-uploaded-by-session' })
+  } else if (guestPublish) {
+    logNative('stop.upload', { envId: id, skipped: true, reason: 'guest-no-snapshot' })
   } else {
     try {
       await new Promise(r => setTimeout(r, 400))
@@ -2726,6 +2926,11 @@ async function handleNativeCall(name, params = [], req) {
       const id = String(params[0])
       return syncProfileToCloud(id, req)
     }
+    case 'publishLocalProfile': {
+      const id = String(params[0])
+      const opt = params[1] && typeof params[1] === 'object' ? params[1] : {}
+      return publishLocalProfile(id, req, opt)
+    }
     case 'syncProfileFromCloud': {
       const id = String(params[0])
       return syncProfileFromCloud(id, req)
@@ -2871,5 +3076,7 @@ module.exports = {
   isStoreJddjEntryUrl: require('./jddj-entry-url').isStoreJddjEntryUrl,
   pullProfileIfNeeded,
   uploadPackedSnapshot,
+  publishLocalProfile,
+  isGuestPublishBlocked,
   getCloudToken
 }

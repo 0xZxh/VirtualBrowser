@@ -608,6 +608,15 @@ async function syncCookiesFromCdp(envId, port, token, options = {}) {
       reason: 'no-user-cookie',
       cookieCount: local.cookieCount
     })
+  } else if (options.skipCloudPut) {
+    cloudPut = 'skipped-guest'
+    logNative('cookie.sync', {
+      envId: String(envId),
+      loggedIn: true,
+      cloudPut,
+      reason: 'guest-no-snapshot',
+      cookieCount: local.cookieCount
+    })
   } else {
     try {
       await persistCookiesToBackend(envId, cookies, token)
@@ -787,7 +796,10 @@ async function runSessionJob(runtime, envId, req, options = {}) {
     // 3) Cookie 写回（有 user cookie 才上云）。页面只在随后的抓取里打开一次。
     let cookies = []
     try {
-      const synced = await syncCookiesFromCdp(id, port, token, { timeoutMs: 15000 })
+      const synced = await syncCookiesFromCdp(id, port, token, {
+        timeoutMs: 15000,
+        skipCloudPut: !!(runtime.isGuestPublishBlocked && runtime.isGuestPublishBlocked(id))
+      })
       cookiesResult = {
         cookieCount: synced.cookieCount,
         loggedIn: !!synced.loggedIn,
@@ -966,7 +978,15 @@ async function runSessionJob(runtime, envId, req, options = {}) {
       })
     }
 
-    if (cookiesResult.loggedIn && token) {
+    if (runtime.isGuestPublishBlocked && runtime.isGuestPublishBlocked(id)) {
+      upload = { ok: false, skipped: true, reason: 'guest-no-snapshot' }
+      warnNative('jddj.profile.pack', {
+        runId,
+        envId: id,
+        skipped: true,
+        reason: 'guest-no-snapshot'
+      })
+    } else if (cookiesResult.loggedIn && token) {
       enqueueBackgroundProfileUpload(runtime, id, path.join(getWorkersRoot(), id), req)
       upload = { ok: false, skipped: true, reason: 'background' }
       logNative('jddj.profile.pack', {
@@ -1114,7 +1134,10 @@ async function runInFlightSessionJob(runtime, envId, req, options = {}) {
     // 2) Cookie 同步写回本地与云端。后台标签只在抓取时导航一次。
     let cookies = []
     try {
-      const synced = await syncCookiesFromCdp(id, port, token, { timeoutMs: 12000 })
+      const synced = await syncCookiesFromCdp(id, port, token, {
+        timeoutMs: 12000,
+        skipCloudPut: !!(runtime.isGuestPublishBlocked && runtime.isGuestPublishBlocked(id))
+      })
       cookiesResult = {
         cookieCount: synced.cookieCount,
         loggedIn: !!synced.loggedIn,

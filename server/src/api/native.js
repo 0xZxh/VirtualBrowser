@@ -695,6 +695,14 @@ export async function addBrowser(item, defaultName) {
     await syncEnvCrxBindings(envId, cleaned.crxIds || []).catch(console.warn)
     if (created) {
       await mergeSyncToBridge([created], { syncWorkers: 'ids', ids: [envId] })
+      // 本机已有 Cookie/存储就立刻上传，另一台才能打开。空目录或过小 zip 会跳过。
+      await chromeSendTimeout('publishLocalProfile', 120000, envId, {
+        requireLoggedIn: false,
+        ignoreGuestBlock: true,
+        reason: 'create'
+      }).catch(err => {
+        console.warn('[createBrowser] profile upload', err)
+      })
     }
     return created
   }

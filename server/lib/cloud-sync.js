@@ -142,8 +142,11 @@ async function getSnapshotMeta(envId, token) {
 }
 
 /**
- * 上传前版本闸门：云端 version 高于本机 cloud-meta 则拒绝（stale-local）。
- * @returns {{ ok: true } | { ok: false, reason: string, cloudMeta: object|null, localCloudMeta: object|null }}
+ * 上传前版本闸门。
+ * 云端已有快照但本机没有对齐过的 cloud-meta：拒绝（unaligned-local），避免另一台空会话抢先占版本。
+ * 云端还没有快照：允许本机第一次发布。
+ * 云端 version 高于本机：拒绝（stale-local）。
+ * @returns {{ ok: true, reason: string, cloudMeta: object|null, localCloudMeta: object|null } | { ok: false, reason: string, cloudMeta: object|null, localCloudMeta: object|null }}
  */
 async function shouldUploadToCloud(envId, token) {
   let cloudMeta = null
@@ -158,12 +161,24 @@ async function shouldUploadToCloud(envId, token) {
     return { ok: true, reason: 'meta-check-failed', cloudMeta: null, localCloudMeta: null }
   }
   const localCloudMeta = readLocalCloudMeta(envId)
+  const cloudVersion =
+    cloudMeta && cloudMeta.version != null ? Number(cloudMeta.version) : null
+  const localVersion =
+    localCloudMeta && localCloudMeta.version != null
+      ? Number(localCloudMeta.version)
+      : null
+  if (cloudVersion != null && !Number.isFinite(localVersion)) {
+    return {
+      ok: false,
+      reason: 'unaligned-local',
+      cloudMeta,
+      localCloudMeta
+    }
+  }
   if (
-    cloudMeta &&
-    cloudMeta.version != null &&
-    localCloudMeta &&
-    localCloudMeta.version != null &&
-    Number(cloudMeta.version) > Number(localCloudMeta.version)
+    cloudVersion != null &&
+    localVersion != null &&
+    cloudVersion > localVersion
   ) {
     return {
       ok: false,
@@ -172,7 +187,12 @@ async function shouldUploadToCloud(envId, token) {
       localCloudMeta
     }
   }
-  return { ok: true, reason: 'ok', cloudMeta, localCloudMeta }
+  return {
+    ok: true,
+    reason: cloudVersion == null ? 'first-publish' : 'ok',
+    cloudMeta,
+    localCloudMeta
+  }
 }
 
 async function uploadSnapshot(envId, zipPath, token) {
@@ -188,13 +208,16 @@ async function uploadSnapshot(envId, zipPath, token) {
       localVersion: gate.localCloudMeta && gate.localCloudMeta.version,
       cloudVersion: gate.cloudMeta && gate.cloudMeta.version
     })
+    const unaligned = gate.reason === 'unaligned-local'
     const err = new Error(
-      `本地快照版本落后于云端（本地 v${
-        gate.localCloudMeta && gate.localCloudMeta.version
-      } / 云端 v${gate.cloudMeta && gate.cloudMeta.version}），请先拉取再上传`
+      unaligned
+        ? '本机还没有对齐过云端快照，不能上传，以免覆盖另一台电脑上的资料。'
+        : `本地快照版本落后于云端（本地 v${
+            gate.localCloudMeta && gate.localCloudMeta.version
+          } / 云端 v${gate.cloudMeta && gate.cloudMeta.version}），请先拉取再上传`
     )
-    err.code = 'stale-local'
-    err.reason = 'stale-local'
+    err.code = unaligned ? 'unaligned-local' : 'stale-local'
+    err.reason = gate.reason || 'stale-local'
     err.cloudMeta = gate.cloudMeta
     err.localCloudMeta = gate.localCloudMeta
     throw err
