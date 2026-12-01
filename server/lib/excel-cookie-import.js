@@ -122,44 +122,103 @@ function buildCookieExcelTemplateBuffer() {
 }
 
 const SHOP_EXPORT_HEADERS = [
-  '环境ID',
-  '环境名称',
-  '店名',
-  '门店ID',
+  '店铺名称',
+  '店铺id',
+  '商家ID',
+  '商家id',
+  '子账号',
   '电话',
-  '地址',
-  '营业状态',
-  '首次登录时间',
-  '最近刷新'
+  '地址'
 ]
 
-/** 店铺字段表格。rows: { id, name, shopName, shopId, phone, address, businessStatus, firstLoginAt, lastRefreshAt } */
+function isPlaceholderSubAccount(account) {
+  if (!account || typeof account !== 'object') return true
+  const org = String(
+    account.orgCode != null && account.orgCode !== ''
+      ? account.orgCode
+      : account.accountId || ''
+  ).trim()
+  const name = String(account.accountName || account.loginName || '').trim()
+  if (org === '1' || org === '2') return true
+  if (/普通实名|京东实名/.test(name)) return true
+  return !org && !name
+}
+
+function joinCells(values) {
+  const out = []
+  const seen = new Set()
+  for (const value of values) {
+    const text = String(value == null ? '' : value).trim()
+    if (!text || seen.has(text)) continue
+    seen.add(text)
+    out.push(text)
+  }
+  return out.join(',')
+}
+
+/**
+ * 图片表头对应的一行。
+ * rows / source: { name, shopName, shopId, phone, address, subAccounts }
+ */
+function jddjShopExportCells(source) {
+  const row = source || {}
+  const subs = (Array.isArray(row.subAccounts) ? row.subAccounts : []).filter(
+    account => !isPlaceholderSubAccount(account)
+  )
+  const merchantIds = []
+  const merchantNames = []
+  const subAccounts = []
+  let subPhone = ''
+  for (const account of subs) {
+    const org = String(
+      account.orgCode != null && account.orgCode !== ''
+        ? account.orgCode
+        : account.accountId || ''
+    ).trim()
+    const accountName = String(account.accountName || '').trim()
+    const loginName = String(account.loginName || '').trim()
+    if (org) merchantIds.push(org)
+    if (accountName || loginName) merchantNames.push(accountName || loginName)
+    if (loginName) subAccounts.push(loginName)
+    if (!subPhone) {
+      subPhone = String(account.phone || account.mobile || account.tel || '').trim()
+    }
+  }
+  return {
+    shopName: String(row.shopName || row.name || '').trim(),
+    shopId: row.shopId != null ? String(row.shopId).trim() : '',
+    merchantId: joinCells(merchantIds),
+    merchantName: joinCells(merchantNames),
+    subAccount: joinCells(subAccounts) || 'N/A',
+    phone: String(row.phone || '').trim() || subPhone,
+    address: String(row.address || '').trim()
+  }
+}
+
+/** 店铺字段表格。 */
 function buildJddjShopExportBuffer(rows) {
   const aoa = [SHOP_EXPORT_HEADERS]
   for (const row of rows || []) {
+    const cells = jddjShopExportCells(row)
     aoa.push([
-      row && row.id != null ? row.id : '',
-      (row && row.name) || '',
-      (row && row.shopName) || '',
-      (row && row.shopId) || '',
-      (row && row.phone) || '',
-      (row && row.address) || '',
-      (row && row.businessStatus) || '',
-      (row && row.firstLoginAt) || '',
-      (row && row.lastRefreshAt) || ''
+      cells.shopName,
+      cells.shopId,
+      cells.merchantId,
+      cells.merchantName,
+      cells.subAccount,
+      cells.phone,
+      cells.address
     ])
   }
   const ws = XLSX.utils.aoa_to_sheet(aoa)
   ws['!cols'] = [
-    { wch: 12 },
-    { wch: 18 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 14 },
     { wch: 24 },
+    { wch: 18 },
     { wch: 16 },
-    { wch: 16 },
-    { wch: 36 },
-    { wch: 12 },
-    { wch: 22 },
-    { wch: 22 }
+    { wch: 36 }
   ]
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, '店铺')
@@ -173,5 +232,7 @@ module.exports = {
   REQUIRED_HEADERS,
   readExcelCookieRows,
   buildCookieExcelTemplateBuffer,
-  buildJddjShopExportBuffer
+  buildJddjShopExportBuffer,
+  jddjShopExportCells,
+  isPlaceholderSubAccount
 }

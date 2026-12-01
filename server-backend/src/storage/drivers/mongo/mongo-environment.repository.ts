@@ -46,7 +46,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
   ): Promise<EnvironmentRecord[]> {
     const skip = Math.max(0, options.skip || 0)
     const limit = Math.max(1, options.limit || 20)
-    const desc = options.sortOrder === 'desc' ? -1 : 1
+    const desc: 1 | -1 = options.sortOrder === 'desc' ? -1 : 1
     const sortBy =
       options.sortBy === 'createdAt' || options.sortBy === 'name' || options.sortBy === 'shopId'
         ? options.sortBy
@@ -62,7 +62,7 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     }
 
     const match = this.buildQuery(filter)
-    const sort =
+    const sort: Record<string, 1 | -1> =
       sortBy === 'name'
         ? { _name: desc, _envIdNum: desc }
         : sortBy === 'shopId'

@@ -137,12 +137,13 @@ function isAdmin() {
   return readCachedRoles().includes('admin')
 }
 
-async function manualBrowserOpen() {
+async function manualBrowserIds() {
   try {
     const res = await chromeSend('hasManualBrowser')
-    return !!(res && res.open)
+    const ids = res && Array.isArray(res.ids) ? res.ids : []
+    return ids.map(id => String(id)).filter(Boolean)
   } catch (_) {
-    return false
+    return []
   }
 }
 
@@ -461,16 +462,11 @@ export async function runJddjScheduleTick(options = {}) {
   let ok = 0
   let fail = 0
   let enabledCount = 0
-  let yielded = null
+  const yielded = null
   const seen = new Set()
+  const skippedOpen = []
 
   try {
-    if (await manualBrowserOpen()) {
-      yielded = 'manual-browser'
-      appendNativeLog('INFO', 'jddj.schedule.tick.yield', { reason: yielded })
-      return { skipped: true, reason: yielded }
-    }
-
     const cursor = await loadCursor()
     appendNativeLog('INFO', 'jddj.schedule.tick', {
       nextExpectedAt: nextAt,
@@ -494,16 +490,18 @@ export async function runJddjScheduleTick(options = {}) {
         })
         break
       }
-      if (await manualBrowserOpen()) {
-        yielded = 'manual-browser'
-        appendNativeLog('INFO', 'jddj.schedule.tick.yield', {
-          reason: yielded,
-          done: index
-        })
-        break
-      }
       const envId = String(env && env.id)
       if (!envId || seen.has(envId)) continue
+      const openIds = await manualBrowserIds()
+      if (openIds.includes(envId)) {
+        seen.add(envId)
+        skippedOpen.push(envId)
+        appendNativeLog('INFO', 'jddj.schedule.tick.skip-open', {
+          envId,
+          done: index
+        })
+        continue
+      }
       seen.add(envId)
       index += 1
       try {
@@ -526,6 +524,7 @@ export async function runJddjScheduleTick(options = {}) {
       fail,
       enabledCount,
       yielded,
+      skippedOpen,
       elapsedMs: Date.now() - startedAt,
       nextExpectedAt: nextAt
     })
@@ -534,6 +533,7 @@ export async function runJddjScheduleTick(options = {}) {
       fail,
       enabledCount,
       yielded,
+      skippedOpen,
       elapsedMs: Date.now() - startedAt,
       nextAt
     })

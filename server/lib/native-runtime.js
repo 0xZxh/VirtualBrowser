@@ -498,16 +498,21 @@ function getRunningIds() {
   return ids
 }
 
-/** 用户手动打开的窗口（非挂机会话）。挂机让路，避免再抢内核。 */
-function hasManualBrowserRunning() {
+/** 用户手动打开的窗口（非挂机会话）。这些环境本轮跳过，其它店继续刷。 */
+function listManualBrowserIds() {
+  const ids = []
   for (const [id, proc] of running.entries()) {
     if (!proc || proc.exitCode != null || proc.killed) {
       running.delete(id)
       continue
     }
-    if (!proc.vbSessionMode) return true
+    if (!proc.vbSessionMode) ids.push(String(id))
   }
-  return false
+  return ids
+}
+
+function hasManualBrowserRunning() {
+  return listManualBrowserIds().length > 0
 }
 
 function extractBearerToken(req) {
@@ -2860,8 +2865,10 @@ async function handleNativeCall(name, params = [], req) {
       return stopBrowser(params[0], req, params[1] || {})
     case 'getRuningBrowser':
       return getRunningIds()
-    case 'hasManualBrowser':
-      return { open: hasManualBrowserRunning() }
+    case 'hasManualBrowser': {
+      const ids = listManualBrowserIds()
+      return { open: ids.length > 0, ids }
+    }
     case 'getEnvDebugPort':
       return getEnvDebugPort(params[0])
     case 'getEnvDebugInfo':

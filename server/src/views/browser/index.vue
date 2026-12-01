@@ -1222,7 +1222,8 @@ import { parseShopIdFromCookies, mergeShopIdIntoSnapshot } from '@lib/jddj-shop-
 import {
   readExcelCookieRows,
   buildCookieExcelTemplateBuffer,
-  buildJddjShopExportBuffer
+  buildJddjShopExportBuffer,
+  jddjShopExportCells
 } from '@lib/excel-cookie-import'
 import { saveAs } from 'file-saver'
 import waves from '@/directive/waves' // waves directive
@@ -1919,8 +1920,8 @@ export default {
         }
       }
       if (detail.event === 'tick-end') {
-        if (detail.yielded === 'manual-browser') {
-          this.jddjScheduleRunningText = '有浏览器窗口打开，本轮自动刷新已暂停'
+        if (detail.skippedOpen && detail.skippedOpen.length) {
+          this.jddjScheduleRunningText = '正在打开的窗口本轮跳过，其余继续'
         } else {
           this.jddjScheduleRunningText = ''
         }
@@ -2095,13 +2096,17 @@ export default {
     },
     jddjExportView(row) {
       const jddj = (row && row.siteSnapshot && row.siteSnapshot.jddj) || {}
-      const subs = Array.isArray(jddj.subAccounts) ? jddj.subAccounts : []
-      const subPhone = subs.map(a => a && (a.phone || a.mobile || a.tel)).find(Boolean) || ''
+      const cells = jddjShopExportCells({
+        name: row && row.name,
+        shopName: jddj.shopName,
+        shopId: jddj.shopId,
+        phone: jddj.phone,
+        address: jddj.address,
+        subAccounts: jddj.subAccounts
+      })
       return {
-        shopName: jddj.shopName || '',
-        shopId: jddj.shopId != null ? String(jddj.shopId) : '',
-        phone: jddj.phone || subPhone || '',
-        address: jddj.address || '',
+        ...cells,
+        subAccounts: Array.isArray(jddj.subAccounts) ? jddj.subAccounts : [],
         businessStatus: jddj.businessStatus || '',
         firstLoginAt: jddj.firstLoginAt || '',
         lastRefreshAt: jddj.lastRefreshAt || ''
@@ -3865,15 +3870,12 @@ export default {
       saveAs(blob, fileName)
       try {
         const sheetRows = enriched.map(row => ({
-          id: row.id,
           name: row.name,
           shopName: row.shopName,
           shopId: row.shopId,
           phone: row.phone,
           address: row.address,
-          businessStatus: row.businessStatus,
-          firstLoginAt: row.firstLoginAt,
-          lastRefreshAt: row.lastRefreshAt
+          subAccounts: row.subAccounts
         }))
         const buf = buildJddjShopExportBuffer(sheetRows)
         saveAs(
