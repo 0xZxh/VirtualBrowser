@@ -263,6 +263,13 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
       parts.push(`json_extract(payload, '$.siteSnapshot.jddj.shopId') = ?`)
       params.push(shopIdFilter)
     }
+    if (filter.disabled === true) {
+      parts.push(`json_extract(payload, '$.disabled') = 1`)
+    } else if (filter.disabled === false) {
+      parts.push(
+        `(json_extract(payload, '$.disabled') IS NULL OR json_extract(payload, '$.disabled') = 0)`
+      )
+    }
     const beforeId = filter.beforeId != null ? String(filter.beforeId).trim() : ''
     if (beforeId) {
       const n = Number(beforeId)
@@ -301,6 +308,29 @@ export class SqliteEnvironmentRepository implements EnvironmentRepository {
           clauses.push(`env_id LIKE ? ESCAPE '\\'`)
           params.push(like)
         }
+      }
+      if (want('shopid')) {
+        clauses.push(`${shopIdExpr} LIKE ? ESCAPE '\\'`)
+        params.push(like)
+      }
+      const phoneLike = `%${this.escapeLike(q.replace(/[\s-]/g, ''))}%`
+      const phoneExpr = (column: string) =>
+        `REPLACE(REPLACE(IFNULL(${column}, ''), ' ', ''), '-', '') LIKE ? ESCAPE '\\'`
+      if (want('phone')) {
+        clauses.push(phoneExpr(`json_extract(payload, '$.siteSnapshot.jddj.phone')`))
+        params.push(phoneLike)
+        clauses.push(
+          `EXISTS (SELECT 1 FROM json_each(json_extract(payload, '$.siteSnapshot.jddj.subAccounts')) sa WHERE ${phoneExpr(
+            `json_extract(sa.value, '$.phone')`
+          )})`
+        )
+        params.push(phoneLike)
+      }
+      if (want('sub')) {
+        clauses.push(
+          `EXISTS (SELECT 1 FROM json_each(json_extract(payload, '$.siteSnapshot.jddj.subAccounts')) sa WHERE IFNULL(json_extract(sa.value, '$.loginName'), '') LIKE ? ESCAPE '\\' OR IFNULL(json_extract(sa.value, '$.accountName'), '') LIKE ? ESCAPE '\\')`
+        )
+        params.push(like, like)
       }
       if (clauses.length) parts.push(`(${clauses.join(' OR ')})`)
     }

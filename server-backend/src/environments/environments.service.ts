@@ -137,6 +137,8 @@ export class EnvironmentsService {
       view?: string
       /** 只返回数字 id 小于该值的环境；旧客户端不传 */
       beforeId?: string
+      /** 1/true 只看停用，0/false 排除停用 */
+      disabled?: string
     }
   ): Promise<{ items: BrowserEnvironmentItem[]; total: number }> {
     const page = Math.max(1, Number(query.page) || 1)
@@ -153,6 +155,13 @@ export class EnvironmentsService {
     const sortOrder = query.sortOrder === 'desc' ? 'desc' : 'asc'
     const summary = String(query.view || '').toLowerCase() === 'summary'
     const beforeId = query.beforeId != null ? String(query.beforeId).trim() : ''
+    const disabledRaw = query.disabled != null ? String(query.disabled).trim().toLowerCase() : ''
+    const disabled =
+      disabledRaw === '1' || disabledRaw === 'true'
+        ? true
+        : disabledRaw === '0' || disabledRaw === 'false'
+          ? false
+          : undefined
 
     const filter = {
       ...(this.isAdmin(user)
@@ -164,7 +173,8 @@ export class EnvironmentsService {
       ...(group ? { group } : {}),
       ...(q ? { q, qField } : {}),
       ...(shopId ? { shopId } : {}),
-      ...(beforeId ? { beforeId } : {})
+      ...(beforeId ? { beforeId } : {}),
+      ...(disabled === undefined ? {} : { disabled })
     }
 
     const [records, total] = await Promise.all([

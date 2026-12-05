@@ -230,6 +230,17 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
     if (shopIdFilter) {
       query['payload.siteSnapshot.jddj.shopId'] = shopIdFilter
     }
+    if (filter.disabled === true) {
+      query['payload.disabled'] = true
+    } else if (filter.disabled === false) {
+      and.push({
+        $or: [
+          { 'payload.disabled': false },
+          { 'payload.disabled': { $exists: false } },
+          { 'payload.disabled': null as unknown as boolean }
+        ]
+      })
+    }
     const beforeId = filter.beforeId != null ? String(filter.beforeId).trim() : ''
     if (beforeId && Number.isFinite(Number(beforeId))) {
       and.push({
@@ -273,6 +284,63 @@ export class MongoEnvironmentRepository implements EnvironmentRepository {
         } else {
           or.push({ envId: { $regex: escaped, $options: 'i' } })
         }
+      }
+      if (want('shopid')) {
+        or.push({
+          $expr: {
+            $regexMatch: { input: shopIdAsText, regex: escaped, options: 'i' }
+          }
+        })
+      }
+      if (want('phone')) {
+        const phoneRegex = q.replace(/[\s-]/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const compactPhone = (input: unknown) => ({
+          $replaceAll: {
+            input: {
+              $replaceAll: {
+                input: { $toString: { $ifNull: [input, ''] } },
+                find: ' ',
+                replacement: ''
+              }
+            },
+            find: '-',
+            replacement: ''
+          }
+        })
+        or.push({
+          $expr: {
+            $regexMatch: {
+              input: compactPhone('$payload.siteSnapshot.jddj.phone'),
+              regex: phoneRegex,
+              options: 'i'
+            }
+          }
+        })
+        or.push({
+          $expr: {
+            $anyElementTrue: {
+              $map: {
+                input: { $ifNull: ['$payload.siteSnapshot.jddj.subAccounts', []] },
+                as: 'sa',
+                in: {
+                  $regexMatch: {
+                    input: compactPhone('$$sa.phone'),
+                    regex: phoneRegex,
+                    options: 'i'
+                  }
+                }
+              }
+            }
+          }
+        })
+      }
+      if (want('sub')) {
+        or.push({
+          'payload.siteSnapshot.jddj.subAccounts.loginName': { $regex: escaped, $options: 'i' }
+        })
+        or.push({
+          'payload.siteSnapshot.jddj.subAccounts.accountName': { $regex: escaped, $options: 'i' }
+        })
       }
       if (or.length) and.push({ $or: or })
     }

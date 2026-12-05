@@ -35,7 +35,8 @@ export class EnvironmentsController {
     @Query('shopId') shopId?: string,
     @Query('ownerId') ownerId?: string,
     @Query('view') view?: string,
-    @Query('beforeId') beforeId?: string
+    @Query('beforeId') beforeId?: string,
+    @Query('disabled') disabled?: string
   ) {
     // Always return paginated shape for list UI; defaults page=1 limit=20
     // view=summary：列表摘要（无 cookie）；缺省完整 payload，兼容旧客户端
@@ -50,7 +51,8 @@ export class EnvironmentsController {
       shopId,
       ownerId,
       view,
-      beforeId
+      beforeId,
+      disabled
     })
     return { code: 0, data }
   }

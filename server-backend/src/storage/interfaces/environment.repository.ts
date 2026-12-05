@@ -15,6 +15,8 @@ export type EnvironmentListFilter = {
   shopId?: string
   /** 仅返回数字 envId 小于该值的记录（配合 id 倒序，供自动刷新续刷） */
   beforeId?: string
+  /** true 只看停用；false 排除停用。缺省不过滤。 */
+  disabled?: boolean
 }
 
 export type EnvironmentPageOptions = {

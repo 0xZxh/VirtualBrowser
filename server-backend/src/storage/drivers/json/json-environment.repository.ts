@@ -12,8 +12,10 @@ import {
   EnvironmentRepository
 } from '../../interfaces/environment.repository'
 import {
+  extractJddjPhones,
   extractJddjShopId,
   extractJddjShopName,
+  extractJddjSubAccounts,
   matchesEnvironmentQuery,
   matchesGroupFilter
 } from '../../group-filter.util'
@@ -178,6 +180,8 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
       if (filter.group && !matchesGroupFilter(row.group, filter.group)) return false
       const rowShopId = extractJddjShopId(row.payload || {})
       if (shopIdFilter && rowShopId !== shopIdFilter) return false
+      if (filter.disabled === true && !(row.payload && row.payload.disabled === true)) return false
+      if (filter.disabled === false && row.payload && row.payload.disabled === true) return false
       if (filter.beforeId != null && String(filter.beforeId).trim() !== '') {
         const before = Number(filter.beforeId)
         const idn = parseInt(String(row.envId), 10)
@@ -191,7 +195,9 @@ export class JsonEnvironmentRepository implements EnvironmentRepository {
             name: row.name,
             envId: row.envId,
             shopId: rowShopId,
-            shopName: extractJddjShopName(row.payload || {})
+            shopName: extractJddjShopName(row.payload || {}),
+            phones: extractJddjPhones(row.payload || {}),
+            subAccounts: extractJddjSubAccounts(row.payload || {})
           })
         ) {
           return false

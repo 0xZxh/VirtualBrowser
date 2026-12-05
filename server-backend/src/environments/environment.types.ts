@@ -92,6 +92,7 @@ export function toBrowserItemSummary(record: EnvironmentRecord): BrowserEnvironm
     updatedAt: full.updatedAt,
     autoJddj: !!full.autoJddj,
     jddjAutoRefresh: !!full.jddjAutoRefresh,
+    disabled: full.disabled === true,
     homepage,
     crxIds: Array.isArray(full.crxIds) ? full.crxIds : [],
     proxy:
